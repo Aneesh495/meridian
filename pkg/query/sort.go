@@ -196,14 +196,10 @@ func (s *SortOperator) materializeSlice(allChunks []*stream.Chunk, slice []rowLo
 		}
 	}
 
-	for outR, loc := range slice {
+	for _, loc := range slice {
 		for colIdx := 0; colIdx < schema.FieldCount(); colIdx++ {
 			val := extractVectorValue(allChunks[loc.chunkIdx].Column(colIdx), loc.rowIdx)
-			if val == nil {
-				vectors[colIdx].SetNull(outR)
-			} else {
-				appendValueToVector(vectors[colIdx], val)
-			}
+			appendValueToVector(vectors[colIdx], val)
 		}
 	}
 
