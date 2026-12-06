@@ -172,7 +172,7 @@ func (h *HashJoinOperator) assembleJoinedChunk(probeChunk *stream.Chunk, buildRe
 		// Copy build side columns (first buildColsCount columns)
 		for c := 0; c < buildColsCount && c < len(outputCols); c++ {
 			if bRef.chunkIdx == -1 {
-				outputCols[c].SetNull(outR)
+				appendValueToVector(outputCols[c], nil)
 			} else {
 				val := extractVectorValue(h.buildChunks[bRef.chunkIdx].Column(c), bRef.rowIdx)
 				appendValueToVector(outputCols[c], val)
