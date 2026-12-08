@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"github.com/Aneesh495/meridian/pkg/server"
 	"github.com/Aneesh495/meridian/pkg/tui"
@@ -48,7 +49,7 @@ func main() {
 		err = repl.Run()
 
 	case "version", "--version", "-v":
-		fmt.Printf("meridian version %s (darwin/arm64, pure Go)\n", Version)
+		fmt.Printf("meridian version %s (%s/%s, pure Go)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return
 
 	case "help", "--help", "-h":
