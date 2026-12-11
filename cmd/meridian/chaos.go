@@ -20,6 +20,13 @@ func runChaos(args []string) error {
 		return err
 	}
 
+	if *ops < 1 {
+		return fmt.Errorf("--ops must be positive")
+	}
+	if !(*dropRate >= 0 && *dropRate <= 1) {
+		return fmt.Errorf("--droprate must be between 0 and 1")
+	}
+
 	netCfg := sim.DefaultNetworkConfig
 	netCfg.DropRate = *dropRate
 
