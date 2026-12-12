@@ -157,7 +157,7 @@ go build -o meridian ./cmd/meridian
 ### 2. Start a Standalone Meridian Node
 
 ```bash
-./meridian start --id 1 --addr :9091 --data-dir ./data/node-1
+./meridian start --id 1 --listen 127.0.0.1:9091 --data ./data/node-1
 ```
 
 ### 3. Launch the Interactive REPL Shell
@@ -165,7 +165,7 @@ go build -o meridian ./cmd/meridian
 Connect directly to the running node:
 
 ```bash
-./meridian repl --addr 127.0.0.1:9091
+./meridian repl 127.0.0.1:9091
 ```
 
 Inside the REPL, execute key-value mutations and relational SQL queries:
