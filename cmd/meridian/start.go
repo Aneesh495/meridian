@@ -27,6 +27,10 @@ func runStart(args []string) error {
 		return err
 	}
 
+	if *nodeID < 1 {
+		return fmt.Errorf("--id must be a positive integer, got %d", *nodeID)
+	}
+
 	cfg := server.DefaultConfig(core.NodeID(*nodeID), *listenAddr)
 	cfg.DataDir = *dataDir
 	cfg.ShardCount = *shardCount
