@@ -20,6 +20,9 @@ func runChaos(args []string) error {
 		return err
 	}
 
+	if *nodeCount < 1 {
+		return fmt.Errorf("--nodes must be positive")
+	}
 	if *ops < 1 {
 		return fmt.Errorf("--ops must be positive")
 	}
