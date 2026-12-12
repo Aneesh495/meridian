@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -42,6 +43,14 @@ type Engine struct {
 
 // Open initializes or recovers a storage engine from disk.
 func Open(opts Options) (*Engine, error) {
+	// A node started with a fresh --data path has no directory yet; create it
+	// so the first WAL segment can be written.
+	if opts.DataDir != "" {
+		if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create data directory %s: %w", opts.DataDir, err)
+		}
+	}
+
 	// First run crash recovery on existing WAL segments
 	recResult, err := wal.Recover(opts.DataDir)
 	if err != nil {
