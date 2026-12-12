@@ -21,3 +21,14 @@ func TestChaosRejectsEmptyOrInvalidWorkloads(t *testing.T) {
 		})
 	}
 }
+
+func TestChaosRejectsNonPositiveNodeCount(t *testing.T) {
+	for _, argument := range []string{"--nodes=0", "--nodes=-1"} {
+		t.Run(argument, func(t *testing.T) {
+			err := runChaos([]string{argument, "--ops=5", "--seed=42"})
+			if err == nil || !strings.Contains(err.Error(), "--nodes must be positive") {
+				t.Fatalf("runChaos(%s) returned %v; want %q", argument, err, "--nodes must be positive")
+			}
+		})
+	}
+}
