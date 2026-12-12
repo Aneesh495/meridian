@@ -38,13 +38,19 @@ func runStart(args []string) error {
 	if *peersFlag != "" {
 		peerPairs := strings.Split(*peersFlag, ",")
 		for _, pair := range peerPairs {
-			parts := strings.Split(strings.TrimSpace(pair), "=")
-			if len(parts) == 2 {
-				pID, err := strconv.Atoi(parts[0])
-				if err == nil {
-					cfg.Peers[core.NodeID(pID)] = parts[1]
-				}
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
 			}
+			parts := strings.SplitN(pair, "=", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[1]) == "" {
+				return fmt.Errorf("invalid --peers entry %q: expected id=address", pair)
+			}
+			pID, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+			if err != nil || pID < 1 {
+				return fmt.Errorf("invalid --peers entry %q: peer id must be a positive integer", pair)
+			}
+			cfg.Peers[core.NodeID(pID)] = strings.TrimSpace(parts[1])
 		}
 	}
 
