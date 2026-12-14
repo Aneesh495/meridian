@@ -26,6 +26,17 @@ func runBench(args []string) error {
 		return err
 	}
 
+	switch {
+	case *concurrency <= 0:
+		return fmt.Errorf("--concurrency must be positive")
+	case *duration <= 0:
+		return fmt.Errorf("--duration must be positive")
+	case *valSize < 0:
+		return fmt.Errorf("--valsize must be non-negative")
+	case *readPct < 0 || *readPct > 100:
+		return fmt.Errorf("--readpct must be between 0 and 100")
+	}
+
 	client, err := server.NewClient([]string{*addr}, server.DefaultClientOptions)
 	if err != nil {
 		return err
