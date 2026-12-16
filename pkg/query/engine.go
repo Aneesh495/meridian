@@ -99,7 +99,10 @@ func (qe *QueryEngine) Execute(sql string) (Operator, error) {
 	}
 
 	// 4. LIMIT & OFFSET
-	if stmt.Limit > 0 || stmt.Offset > 0 {
+	// Zero is a row count when explicitly present, not unlimited output.
+	if stmt.HasLimit && stmt.Limit == 0 {
+		op = NewMemoryScanOperator(outSchema, nil)
+	} else if stmt.Limit > 0 || stmt.Offset > 0 {
 		op = NewLimitOperator(op, stmt.Limit, stmt.Offset)
 	}
 
