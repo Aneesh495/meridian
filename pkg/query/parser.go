@@ -28,6 +28,7 @@ type SelectStatement struct {
 	GroupBy  []string
 	OrderBy  []SortItem
 	Limit    int
+	HasLimit bool
 	Offset   int
 }
 
@@ -252,6 +253,7 @@ func (p *Parser) parseSelect() (*SelectStatement, error) {
 			return nil, fmt.Errorf("invalid LIMIT number: %s", p.curr.Value)
 		}
 		stmt.Limit = limitVal
+		stmt.HasLimit = true
 		p.advance()
 	}
 
