@@ -101,6 +101,24 @@ func TestVectorizedFilterOperator(t *testing.T) {
 	}
 }
 
+func TestTumblingWindowsContainSignedEventTimes(t *testing.T) {
+	for _, tc := range []struct {
+		event int64
+		want  TimeWindow
+	}{
+		{-1001, TimeWindow{-2000, -1000}},
+		{-1000, TimeWindow{-1000, 0}},
+		{-1, TimeWindow{-1000, 0}},
+		{0, TimeWindow{0, 1000}},
+		{1000, TimeWindow{1000, 2000}},
+	} {
+		got := AssignTumblingWindows(tc.event, time.Second)
+		if got != tc.want {
+			t.Errorf("AssignTumblingWindows(%d) = %+v, want %+v", tc.event, got, tc.want)
+		}
+	}
+}
+
 func TestTumblingWindowAggregator(t *testing.T) {
 	wa := NewWindowAggregator()
 	windowSize := 100 * time.Millisecond

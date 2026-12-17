@@ -24,7 +24,11 @@ type TimeWindow struct {
 // AssignTumblingWindows computes the tumbling window for an event timestamp.
 func AssignTumblingWindows(eventTimeMs int64, windowSize time.Duration) TimeWindow {
 	sizeMs := windowSize.Milliseconds()
-	start := eventTimeMs - (eventTimeMs % sizeMs)
+	offset := eventTimeMs % sizeMs
+	if offset < 0 {
+		offset += sizeMs
+	}
+	start := eventTimeMs - offset
 	return TimeWindow{
 		Start: start,
 		End:   start + sizeMs,
