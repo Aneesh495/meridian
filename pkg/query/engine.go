@@ -38,6 +38,10 @@ func (qe *QueryEngine) Execute(sql string) (Operator, error) {
 		return nil, fmt.Errorf("meridian/query: parse error: %w", err)
 	}
 
+	if len(stmt.GroupBy) != 0 {
+		return nil, fmt.Errorf("meridian/query: GROUP BY is not supported")
+	}
+
 	table, ok := qe.tables[strings.ToUpper(stmt.From)]
 	if !ok {
 		return nil, fmt.Errorf("meridian/query: table not found: %s", stmt.From)
