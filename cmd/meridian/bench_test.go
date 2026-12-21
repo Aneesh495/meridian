@@ -14,6 +14,7 @@ func TestBenchRejectsInvalidWorkloadBeforeConnecting(t *testing.T) {
 		{"--valsize=-1", "--valsize must be non-negative"},
 		{"--readpct=-1", "--readpct must be between 0 and 100"},
 		{"--readpct=101", "--readpct must be between 0 and 100"},
+		{"trailing", "unexpected positional argument"},
 	} {
 		t.Run(tt.argument, func(t *testing.T) {
 			// The invalid endpoint cannot reach a cluster. A workload error must
