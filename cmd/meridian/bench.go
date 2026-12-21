@@ -25,6 +25,9 @@ func runBench(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument: %q", fs.Arg(0))
+	}
 
 	switch {
 	case *concurrency <= 0:
