@@ -94,3 +94,26 @@ func TestBitSetNextSetBit(t *testing.T) {
 		t.Fatalf("expected -1 after 201, got %d", n)
 	}
 }
+
+func TestBitSetSequentialGrowthIsAmortized(t *testing.T) {
+	const words = 4096
+	allocs := testing.AllocsPerRun(3, func() {
+		b := NewBitSet(1)
+		for i := 0; i < words; i++ {
+			b.Set(i * 64)
+		}
+		if b.Count() != words || !b.Test((words-1)*64) {
+			panic("lost bits")
+		}
+	})
+	if allocs > 64 {
+		t.Fatalf("sequential word growth allocated %.0f times", allocs)
+	}
+	b := NewBitSet(1)
+	b.Set(1)
+	b.Set(1024)
+	b.Set(2048)
+	if b.Count() != 3 || b.NextSetBit(2) != 1024 || b.Test(1023) {
+		t.Fatal("sparse growth corrupted zero words")
+	}
+}
