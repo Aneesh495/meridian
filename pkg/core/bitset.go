@@ -22,9 +22,7 @@ func NewBitSet(initialBits int) *BitSet {
 
 func (b *BitSet) ensureCapacity(wordIdx int) {
 	if wordIdx >= len(b.words) {
-		newWords := make([]uint64, wordIdx+1)
-		copy(newWords, b.words)
-		b.words = newWords
+		b.words = append(b.words, make([]uint64, wordIdx+1-len(b.words))...)
 	}
 }
 
