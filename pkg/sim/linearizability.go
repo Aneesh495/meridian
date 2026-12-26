@@ -34,7 +34,10 @@ func CheckLinearizability(model Model, history *History) CheckResult {
 
 	linearized := make([]bool, n)
 	currentOrder := make([]Operation, 0, n)
-	visitedStates := make(map[string]bool)
+	visitedStates := make(map[string][]any)
+	// Only memoize when the sequential specification declares a sound
+	// equivalence for its immutable states. Display formatting is not identity.
+	stateEquality, canMemoize := model.(interface{ EqualState(a, b any) bool })
 	statesExplored := 0
 
 	var search func(state any) bool
@@ -45,12 +48,15 @@ func CheckLinearizability(model Model, history *History) CheckResult {
 			return true // All operations successfully linearized!
 		}
 
-		// State memoization key: bitmask of linearized operations + string representation of state
-		memoKey := fmt.Sprintf("%v:%v", linearized, state)
-		if visitedStates[memoKey] {
-			return false
+		if canMemoize {
+			memoKey := fmt.Sprint(linearized)
+			for _, previous := range visitedStates[memoKey] {
+				if stateEquality.EqualState(previous, state) {
+					return false
+				}
+			}
+			visitedStates[memoKey] = append(visitedStates[memoKey], state)
 		}
-		visitedStates[memoKey] = true
 
 		// Find candidate operations ready to be linearized:
 		// An operation is ready if:
