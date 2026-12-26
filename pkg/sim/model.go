@@ -18,6 +18,10 @@ type Model interface {
 	Equal(observed, expected any) bool
 }
 
+// A model may additionally implement EqualState(a, b any) bool to enable
+// search memoization. Equal states must admit the same future transitions and
+// observed outputs. State values must be immutable throughout the search.
+
 // RegisterInput models read, write, or compare-and-swap operations on a single value register.
 type RegisterInput struct {
 	Op       OpType
@@ -33,6 +37,11 @@ type RegisterModel struct {
 // Init returns the initial register state.
 func (rm RegisterModel) Init() any {
 	return rm.InitialValue
+}
+
+// EqualState compares exact typed register states, not their display values.
+func (rm RegisterModel) EqualState(a, b any) bool {
+	return reflect.DeepEqual(a, b)
 }
 
 // Step computes sequential register transitions.
@@ -99,6 +108,11 @@ type KVModel struct{}
 // Init returns an empty key-value map.
 func (km KVModel) Init() any {
 	return make(map[string][]byte)
+}
+
+// EqualState compares exact dictionary state snapshots.
+func (km KVModel) EqualState(a, b any) bool {
+	return reflect.DeepEqual(a, b)
 }
 
 // Step applies key-value transitions to an immutable-copy dictionary.

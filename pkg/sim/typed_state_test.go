@@ -20,3 +20,13 @@ func TestRegisterTypedStatesKeepDistinctSearchBranches(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterTypedStatesStillRejectImpossibleRead(t *testing.T) {
+	history := NewHistory()
+	history.Record(Operation{Type: OpWrite, Input: int(1), Output: int(1), StartNano: 0, EndNano: 4, Ok: true})
+	history.Record(Operation{Type: OpWrite, Input: "1", Output: "1", StartNano: 1, EndNano: 3, Ok: true})
+	history.Record(Operation{Type: OpRead, Output: int64(1), StartNano: 5, EndNano: 6, Ok: true})
+	if result := CheckLinearizability(RegisterModel{}, history); result.Linearizable {
+		t.Fatalf("unexpected witness for distinct int64 value: %+v", result)
+	}
+}
