@@ -309,6 +309,9 @@ func (p *Parser) parseExpression() (Expr, error) {
 			return nil, err
 		}
 
+		if opStr == "<>" {
+			opStr = "!="
+		}
 		return &BinaryExpr{
 			Left:  left,
 			Op:    Op(opStr),
