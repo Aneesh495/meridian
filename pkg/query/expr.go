@@ -108,7 +108,7 @@ type UnaryExpr struct {
 }
 
 func (u *UnaryExpr) String() string {
-	return fmt.Sprintf("(%s%s)", u.Op, u.Expr)
+	return fmt.Sprintf("(%s %s)", u.Op, u.Expr)
 }
 
 func (u *UnaryExpr) Evaluate(chunk *stream.Chunk) (stream.Vector, error) {
@@ -116,35 +116,52 @@ func (u *UnaryExpr) Evaluate(chunk *stream.Chunk) (stream.Vector, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Op != OpSub {
+	n := chunk.NumRows()
+	switch u.Op {
+	case OpNot:
+		boolVec, ok := vec.(*stream.BoolVector)
+		if !ok {
+			return nil, ErrTypeMismatch
+		}
+		res := stream.NewBoolVector(n)
+		for i := 0; i < n; i++ {
+			if boolVec.IsNull(i) {
+				res.AppendNull()
+				continue
+			}
+			v, _ := boolVec.Get(i)
+			res.Append(!v)
+		}
+		return res, nil
+	case OpSub:
+		if ints, ok := vec.(*stream.Int64Vector); ok {
+			res := stream.NewInt64Vector(n)
+			for i := 0; i < n; i++ {
+				if ints.IsNull(i) {
+					res.AppendNull()
+					continue
+				}
+				v, _ := ints.Get(i)
+				res.Append(-v)
+			}
+			return res, nil
+		}
+		if floats, ok := vec.(*stream.Float64Vector); ok {
+			res := stream.NewFloat64Vector(n)
+			for i := 0; i < n; i++ {
+				if floats.IsNull(i) {
+					res.AppendNull()
+					continue
+				}
+				v, _ := floats.Get(i)
+				res.Append(-v)
+			}
+			return res, nil
+		}
+		return nil, ErrTypeMismatch
+	default:
 		return nil, ErrInvalidOperator
 	}
-	n := chunk.NumRows()
-	if ints, ok := vec.(*stream.Int64Vector); ok {
-		res := stream.NewInt64Vector(n)
-		for i := 0; i < n; i++ {
-			if ints.IsNull(i) {
-				res.AppendNull()
-				continue
-			}
-			v, _ := ints.Get(i)
-			res.Append(-v)
-		}
-		return res, nil
-	}
-	if floats, ok := vec.(*stream.Float64Vector); ok {
-		res := stream.NewFloat64Vector(n)
-		for i := 0; i < n; i++ {
-			if floats.IsNull(i) {
-				res.AppendNull()
-				continue
-			}
-			v, _ := floats.Get(i)
-			res.Append(-v)
-		}
-		return res, nil
-	}
-	return nil, ErrTypeMismatch
 }
 
 // BinaryExpr evaluates an operation between two sub-expressions.
