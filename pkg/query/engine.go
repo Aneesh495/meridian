@@ -83,23 +83,68 @@ func (qe *QueryEngine) Execute(sql string) (Operator, error) {
 		})
 	}
 
+	// ORDER BY may name a selected output column or an input column that
+	// the select list does not return. Hidden input columns are projected
+	// only for the sort and removed afterwards.
+	hidden := 0
+	type orderRef struct {
+		column    string
+		direction SortDirection
+		outIndex  int
+		inputIdx  int
+	}
+	var orderRefs []orderRef
+	if len(stmt.OrderBy) > 0 {
+		for _, o := range stmt.OrderBy {
+			ref := orderRef{column: o.Column, direction: o.Direction, outIndex: -1, inputIdx: -1}
+			for i, f := range outFields {
+				if strings.EqualFold(f.Name, o.Column) {
+					ref.outIndex = i
+					break
+				}
+			}
+			if ref.outIndex < 0 {
+				ref.inputIdx = table.Schema.FieldIndex(o.Column)
+				if ref.inputIdx < 0 {
+					return nil, fmt.Errorf("meridian/query: column %s not found in output", o.Column)
+				}
+				projExprs = append(projExprs, &ColumnExpr{ColIndex: ref.inputIdx, Name: o.Column})
+				outFields = append(outFields, Field{
+					Name: o.Column,
+					Type: table.Schema.Fields[ref.inputIdx].Type,
+				})
+				ref.outIndex = len(outFields) - 1
+				hidden++
+			}
+			orderRefs = append(orderRefs, ref)
+		}
+	}
+
 	outSchema := NewSchema(outFields...)
+	visibleCount := len(outFields) - hidden
 	op = NewProjectOperator(op, projExprs, outSchema)
 
 	// 3. ORDER BY
-	if len(stmt.OrderBy) > 0 {
+	if len(orderRefs) > 0 {
 		var sortKeys []SortKey
-		for _, o := range stmt.OrderBy {
-			colIdx := outSchema.FieldIndex(o.Column)
-			if colIdx < 0 {
-				return nil, fmt.Errorf("meridian/query: column %s not found in output", o.Column)
-			}
+		for _, o := range orderRefs {
 			sortKeys = append(sortKeys, SortKey{
-				Expr:      &ColumnExpr{ColIndex: colIdx, Name: o.Column},
-				Direction: o.Direction,
+				Expr:      &ColumnExpr{ColIndex: o.outIndex, Name: o.column},
+				Direction: o.direction,
 			})
 		}
 		op = NewSortOperator(op, sortKeys)
+	}
+
+	if hidden > 0 {
+		keep := make([]Expr, visibleCount)
+		fields := make([]Field, visibleCount)
+		for i := 0; i < visibleCount; i++ {
+			keep[i] = &ColumnExpr{ColIndex: i, Name: outFields[i].Name}
+			fields[i] = outFields[i]
+		}
+		outSchema = NewSchema(fields...)
+		op = NewProjectOperator(op, keep, outSchema)
 	}
 
 	// 4. LIMIT & OFFSET
