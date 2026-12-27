@@ -294,41 +294,54 @@ func (p *Parser) parseSelectItem() (SelectItem, error) {
 }
 
 func (p *Parser) parseExpression() (Expr, error) {
+	return p.parseOr()
+}
+
+func (p *Parser) parseOr() (Expr, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for strings.ToUpper(p.curr.Value) == "OR" {
+		p.advance()
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Left: left, Op: OpOr, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseAnd() (Expr, error) {
+	left, err := p.parseNot()
+	if err != nil {
+		return nil, err
+	}
+	for strings.ToUpper(p.curr.Value) == "AND" {
+		p.advance()
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Left: left, Op: OpAnd, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseNot() (Expr, error) {
 	if strings.ToUpper(p.curr.Value) == "NOT" {
 		p.advance()
-		inner, err := p.parseNotOperand()
+		inner, err := p.parseNot()
 		if err != nil {
 			return nil, err
 		}
 		return &UnaryExpr{Op: OpNot, Expr: inner}, nil
 	}
-
-	left, err := p.parsePrimary()
-	if err != nil {
-		return nil, err
-	}
-
-	// Check if followed by binary operator
-	if p.curr.Type == TokenOperator || strings.ToUpper(p.curr.Value) == "AND" || strings.ToUpper(p.curr.Value) == "OR" {
-		opStr := strings.ToUpper(p.curr.Value)
-		p.advance()
-
-		right, err := p.parseExpression()
-		if err != nil {
-			return nil, err
-		}
-
-		return &BinaryExpr{
-			Left:  left,
-			Op:    Op(opStr),
-			Right: right,
-		}, nil
-	}
-
-	return left, nil
+	return p.parseComparison()
 }
 
-func isNotOperandComparison(tok Token) bool {
+func isComparisonOp(tok Token) bool {
 	if tok.Type != TokenOperator {
 		return false
 	}
@@ -339,27 +352,53 @@ func isNotOperandComparison(tok Token) bool {
 	return false
 }
 
-func (p *Parser) parseNotOperand() (Expr, error) {
-	if strings.ToUpper(p.curr.Value) == "NOT" {
+func (p *Parser) parseComparison() (Expr, error) {
+	left, err := p.parseAdd()
+	if err != nil {
+		return nil, err
+	}
+	for isComparisonOp(p.curr) {
+		opStr := strings.ToUpper(p.curr.Value)
 		p.advance()
-		inner, err := p.parseNotOperand()
+		right, err := p.parseAdd()
 		if err != nil {
 			return nil, err
 		}
-		return &UnaryExpr{Op: OpNot, Expr: inner}, nil
+		left = &BinaryExpr{Left: left, Op: Op(opStr), Right: right}
 	}
+	return left, nil
+}
+
+func (p *Parser) parseAdd() (Expr, error) {
+	left, err := p.parseMul()
+	if err != nil {
+		return nil, err
+	}
+	for p.curr.Type == TokenOperator && (p.curr.Value == "+" || p.curr.Value == "-") {
+		op := Op(p.curr.Value)
+		p.advance()
+		right, err := p.parseMul()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Left: left, Op: op, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseMul() (Expr, error) {
 	left, err := p.parsePrimary()
 	if err != nil {
 		return nil, err
 	}
-	if isNotOperandComparison(p.curr) {
+	for p.curr.Type == TokenOperator && (p.curr.Value == "*" || p.curr.Value == "/") {
 		op := Op(p.curr.Value)
 		p.advance()
 		right, err := p.parsePrimary()
 		if err != nil {
 			return nil, err
 		}
-		return &BinaryExpr{Left: left, Op: op, Right: right}, nil
+		left = &BinaryExpr{Left: left, Op: op, Right: right}
 	}
 	return left, nil
 }
