@@ -324,19 +324,31 @@ func (p *Parser) parseOr() (Expr, error) {
 }
 
 func (p *Parser) parseAnd() (Expr, error) {
-	left, err := p.parseComparison()
+	left, err := p.parseNot()
 	if err != nil {
 		return nil, err
 	}
 	for strings.ToUpper(p.curr.Value) == "AND" {
 		p.advance()
-		right, err := p.parseComparison()
+		right, err := p.parseNot()
 		if err != nil {
 			return nil, err
 		}
 		left = &BinaryExpr{Left: left, Op: OpAnd, Right: right}
 	}
 	return left, nil
+}
+
+func (p *Parser) parseNot() (Expr, error) {
+	if strings.ToUpper(p.curr.Value) == "NOT" {
+		p.advance()
+		inner, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: OpNot, Expr: inner}, nil
+	}
+	return p.parseComparison()
 }
 
 func isComparisonOp(tok Token) bool {
