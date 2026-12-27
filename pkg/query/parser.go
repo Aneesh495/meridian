@@ -405,6 +405,15 @@ func (p *Parser) parseMul() (Expr, error) {
 }
 
 func (p *Parser) parsePrimary() (Expr, error) {
+	if p.curr.Type == TokenOperator && p.curr.Value == "-" {
+		p.advance()
+		inner, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: OpSub, Expr: inner}, nil
+	}
+
 	if p.curr.Type == TokenNumber {
 		valStr := p.curr.Value
 		p.advance()

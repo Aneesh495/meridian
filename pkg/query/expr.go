@@ -9,9 +9,9 @@ import (
 )
 
 var (
-	ErrTypeMismatch     = errors.New("meridian/query: expression type mismatch")
-	ErrDivisionByZero   = errors.New("meridian/query: division by zero")
-	ErrInvalidOperator  = errors.New("meridian/query: invalid expression operator")
+	ErrTypeMismatch    = errors.New("meridian/query: expression type mismatch")
+	ErrDivisionByZero  = errors.New("meridian/query: division by zero")
+	ErrInvalidOperator = errors.New("meridian/query: invalid expression operator")
 )
 
 // Op identifies arithmetic or comparison operators.
@@ -99,6 +99,52 @@ func (c *ColumnExpr) Evaluate(chunk *stream.Chunk) (stream.Vector, error) {
 		return nil, fmt.Errorf("meridian/query: invalid column index %d", c.ColIndex)
 	}
 	return chunk.Column(c.ColIndex), nil
+}
+
+// UnaryExpr evaluates a prefix operator.
+type UnaryExpr struct {
+	Op   Op
+	Expr Expr
+}
+
+func (u *UnaryExpr) String() string {
+	return fmt.Sprintf("(%s%s)", u.Op, u.Expr)
+}
+
+func (u *UnaryExpr) Evaluate(chunk *stream.Chunk) (stream.Vector, error) {
+	vec, err := u.Expr.Evaluate(chunk)
+	if err != nil {
+		return nil, err
+	}
+	if u.Op != OpSub {
+		return nil, ErrInvalidOperator
+	}
+	n := chunk.NumRows()
+	if ints, ok := vec.(*stream.Int64Vector); ok {
+		res := stream.NewInt64Vector(n)
+		for i := 0; i < n; i++ {
+			if ints.IsNull(i) {
+				res.AppendNull()
+				continue
+			}
+			v, _ := ints.Get(i)
+			res.Append(-v)
+		}
+		return res, nil
+	}
+	if floats, ok := vec.(*stream.Float64Vector); ok {
+		res := stream.NewFloat64Vector(n)
+		for i := 0; i < n; i++ {
+			if floats.IsNull(i) {
+				res.AppendNull()
+				continue
+			}
+			v, _ := floats.Get(i)
+			res.Append(-v)
+		}
+		return res, nil
+	}
+	return nil, ErrTypeMismatch
 }
 
 // BinaryExpr evaluates an operation between two sub-expressions.
