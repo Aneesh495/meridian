@@ -157,6 +157,14 @@ func resolveExpr(expr Expr, schema *Schema) (Expr, error) {
 		return &ColumnExpr{ColIndex: idx, Name: col.Name}, nil
 	}
 
+	if un, ok := expr.(*UnaryExpr); ok {
+		inner, err := resolveExpr(un.Expr, schema)
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: un.Op, Expr: inner}, nil
+	}
+
 	if bin, ok := expr.(*BinaryExpr); ok {
 		left, err := resolveExpr(bin.Left, schema)
 		if err != nil {
