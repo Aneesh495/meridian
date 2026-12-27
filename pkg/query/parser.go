@@ -138,7 +138,17 @@ type Parser struct {
 func ParseSQL(sql string) (*SelectStatement, error) {
 	p := &Parser{tokenizer: NewTokenizer(sql)}
 	p.advance()
-	return p.parseSelect()
+	stmt, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	if p.curr.Type == TokenOperator && p.curr.Value == ";" {
+		p.advance()
+	}
+	if p.curr.Type != TokenEOF {
+		return nil, fmt.Errorf("unexpected token after query: %s", p.curr.Value)
+	}
+	return stmt, nil
 }
 
 func (p *Parser) advance() {
