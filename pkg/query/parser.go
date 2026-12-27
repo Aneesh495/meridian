@@ -180,6 +180,9 @@ func (p *Parser) parseSelect() (*SelectStatement, error) {
 
 		if p.curr.Type == TokenComma {
 			p.advance()
+			if strings.ToUpper(p.curr.Value) == "FROM" || p.curr.Type == TokenEOF {
+				return nil, errors.New("expected select expression after comma")
+			}
 			continue
 		}
 		break
