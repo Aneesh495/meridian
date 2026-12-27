@@ -356,7 +356,10 @@ func (p *Parser) parseComparison() (Expr, error) {
 		return nil, err
 	}
 	for isComparisonOp(p.curr) {
-		opStr := strings.ToUpper(p.curr.Value)
+		opStr := p.curr.Value
+		if opStr == "<>" {
+			opStr = "!="
+		}
 		p.advance()
 		right, err := p.parseAdd()
 		if err != nil {
