@@ -294,6 +294,15 @@ func (p *Parser) parseSelectItem() (SelectItem, error) {
 }
 
 func (p *Parser) parseExpression() (Expr, error) {
+	if strings.ToUpper(p.curr.Value) == "NOT" {
+		p.advance()
+		inner, err := p.parseNotOperand()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: OpNot, Expr: inner}, nil
+	}
+
 	left, err := p.parsePrimary()
 	if err != nil {
 		return nil, err
@@ -316,6 +325,42 @@ func (p *Parser) parseExpression() (Expr, error) {
 		}, nil
 	}
 
+	return left, nil
+}
+
+func isNotOperandComparison(tok Token) bool {
+	if tok.Type != TokenOperator {
+		return false
+	}
+	switch tok.Value {
+	case "=", "!=", "<>", "<", "<=", ">", ">=":
+		return true
+	}
+	return false
+}
+
+func (p *Parser) parseNotOperand() (Expr, error) {
+	if strings.ToUpper(p.curr.Value) == "NOT" {
+		p.advance()
+		inner, err := p.parseNotOperand()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: OpNot, Expr: inner}, nil
+	}
+	left, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
+	}
+	if isNotOperandComparison(p.curr) {
+		op := Op(p.curr.Value)
+		p.advance()
+		right, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		return &BinaryExpr{Left: left, Op: op, Right: right}, nil
+	}
 	return left, nil
 }
 
