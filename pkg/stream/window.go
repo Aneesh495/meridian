@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"container/heap"
 	"time"
 
 	"github.com/Aneesh495/meridian/pkg/hlc"
@@ -66,7 +67,31 @@ type AggregateResult struct {
 
 // WindowAggregator incrementally aggregates numeric events partitioned by group.
 type WindowAggregator struct {
-	accum map[TimeWindow]map[string]*AggregateResult
+	accum           map[TimeWindow]map[string]*AggregateResult
+	expiry          windowExpiryHeap
+	lastFlushChecks int
+}
+
+// A window enters the expiry heap only when its first group is seen.
+// Equal end times are ordered by start for deterministic window traversal.
+type windowExpiryHeap []TimeWindow
+
+func (h windowExpiryHeap) Len() int { return len(h) }
+func (h windowExpiryHeap) Less(i, j int) bool {
+	if h[i].End == h[j].End {
+		return h[i].Start < h[j].Start
+	}
+	return h[i].End < h[j].End
+}
+func (h windowExpiryHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *windowExpiryHeap) Push(x any) {
+	*h = append(*h, x.(TimeWindow))
+}
+func (h *windowExpiryHeap) Pop() any {
+	last := len(*h) - 1
+	window := (*h)[last]
+	*h = (*h)[:last]
+	return window
 }
 
 // NewWindowAggregator creates a clean WindowAggregator.
@@ -82,6 +107,7 @@ func (wa *WindowAggregator) Add(w TimeWindow, group string, val float64) {
 	if !ok {
 		groupMap = make(map[string]*AggregateResult)
 		wa.accum[w] = groupMap
+		heap.Push(&wa.expiry, w)
 	}
 
 	res, ok := groupMap[group]
@@ -115,18 +141,16 @@ func (wa *WindowAggregator) TriggerFlushedWindows(watermark hlc.Timestamp) []Agg
 	watermarkMs := watermark.WallTime / int64(time.Millisecond)
 
 	var emitted []AggregateResult
-	var completedWindows []TimeWindow
-
-	for w, groupMap := range wa.accum {
-		if w.End <= watermarkMs {
-			completedWindows = append(completedWindows, w)
-			for _, res := range groupMap {
-				emitted = append(emitted, *res)
-			}
+	wa.lastFlushChecks = 0
+	for wa.expiry.Len() != 0 {
+		wa.lastFlushChecks++
+		if wa.expiry[0].End > watermarkMs {
+			break
 		}
-	}
-
-	for _, w := range completedWindows {
+		w := heap.Pop(&wa.expiry).(TimeWindow)
+		for _, res := range wa.accum[w] {
+			emitted = append(emitted, *res)
+		}
 		delete(wa.accum, w)
 	}
 
