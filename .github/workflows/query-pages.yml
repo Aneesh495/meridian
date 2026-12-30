@@ -1,0 +1,87 @@
+name: Meridian native query Pages
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Original engine and native adapter tests
+        run: go test ./pkg/query ./pages-query
+      - name: Build original Go query engine for browser
+        run: |
+          mkdir build-demo
+          GOOS=js GOARCH=wasm go build -trimpath -o build-demo/query.wasm ./pages-query
+          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" build-demo/
+          cp pages-query/index.html pages-query/style.css pages-query/app.mjs build-demo/
+          (cd build-demo && sha256sum query.wasm wasm_exec.js > runtime.sha256)
+      - name: Real browser native query acceptance
+        run: |
+          npm install --no-save --package-lock=false playwright@1.58.2
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8888 --bind 127.0.0.1 --directory build-demo &
+          node pages-query/check.mjs http://127.0.0.1:8888/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build-demo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-query-runtime
+          path: build-demo/runtime.sha256
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: native-browser
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Deploy verified native engine
+        uses: actions/deploy-pages@v4
+        id: deployment
+  production-browser:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: deploy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-query-runtime
+          path: build-demo
+      - name: Verify deployed native WASM bytes and browser
+        run: |
+          mkdir -p /tmp/live-query
+          for n in $(seq 1 25); do
+            curl -fsS https://aneesh495.github.io/meridian/runtime.sha256 -o /tmp/live-query/runtime.sha256 && cmp -s build-demo/runtime.sha256 /tmp/live-query/runtime.sha256 && break
+            sleep 5
+          done
+          cmp build-demo/runtime.sha256 /tmp/live-query/runtime.sha256
+          curl -fsS https://aneesh495.github.io/meridian/query.wasm -o /tmp/live-query/query.wasm
+          curl -fsS https://aneesh495.github.io/meridian/wasm_exec.js -o /tmp/live-query/wasm_exec.js
+          (cd /tmp/live-query && sha256sum -c runtime.sha256)
+          npm install --no-save --package-lock=false playwright@1.58.2
+          npx playwright install --with-deps chromium
+          node pages-query/check.mjs https://aneesh495.github.io/meridian/
