@@ -130,3 +130,39 @@ func TestMVCCSnapshotIteratorAndVacuum(t *testing.T) {
 		t.Fatalf("latest version should remain intact after vacuum")
 	}
 }
+
+
+func TestMVCCMalformedIntentFailsClosed(t *testing.T) {
+	for _, raw := range [][]byte{[]byte("{"), []byte("null")} {
+		t.Run(string(raw), func(t *testing.T) {
+			e := NewEngine()
+			key := []byte("synthetic-key")
+			t1 := hlc.NewTimestamp(10, 0, 1)
+			t2 := hlc.NewTimestamp(20, 0, 1)
+			if err := e.Put(key, []byte("committed"), t1); err != nil {
+				t.Fatal(err)
+			}
+			e.tree.Insert(EncodeLockKey(key), raw)
+			if value, _, err := e.Get(key, t2); err == nil || value != nil {
+				t.Fatalf("malformed intent must not be treated as absent: %q, %v", value, err)
+			}
+			if err := e.PutLock(key, &Lock{TxnID: "new", StartTS: t2, Op: core.OpPut, Value: []byte("new")}); err == nil {
+				t.Fatal("malformed intent was overwritten")
+			}
+			if err := e.CommitLock(key, t2); err == nil {
+				t.Fatal("malformed intent was committed")
+			}
+			if got, found := e.tree.Search(EncodeLockKey(key)); !found || !bytes.Equal(got, raw) {
+				t.Fatalf("intent bytes were not preserved: %q", got)
+			}
+			// Explicit removal is an administrative repair operation.
+			if err := e.DeleteLock(key); err != nil {
+				t.Fatal(err)
+			}
+			value, ts, err := e.Get(key, t2)
+			if err != nil || string(value) != "committed" || !ts.Equal(t1) {
+				t.Fatalf("original version changed: %q %v %v", value, ts, err)
+			}
+		})
+	}
+}
