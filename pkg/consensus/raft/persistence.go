@@ -160,10 +160,11 @@ func (r *Node) persistState() bool {
 }
 
 func (r *Node) failStable(err error) {
-	if r.storageErr==nil { r.storageErr=fmt.Errorf("raft: stable state unavailable: %w",err) }
+	if r.storageErr==nil { r.storageErr=fmt.Errorf("raft: node state unavailable: %w",err) }
 	r.role=core.RoleFollower
 	r.leaderID=0
 	r.isPreVote=false
+	r.finishPending(r.storageErr)
 }
 
 func replaceStableImage(path string, data []byte) error {

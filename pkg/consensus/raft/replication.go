@@ -121,6 +121,9 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 		if entry.Index <= r.log.LastIndex() {
 			existingTerm, _ := r.log.Term(entry.Index)
 			if existingTerm != entry.Term {
+				for index := range r.proposeWaiters {
+					if index >= entry.Index { r.finishProposal(index, ErrProposeSuperseded) }
+				}
 				r.log.Truncate(entry.Index)
 				r.log.Append(entry)
 				changed = true
@@ -231,15 +234,13 @@ func (r *Node) applyEntries() {
 
 		entry := entries[0]
 		if r.fsm != nil && len(entry.Data) > 0 {
-			if _, err := r.fsm.Apply(entry); err != nil && r.stablePath != "" {
-				r.failStable(fmt.Errorf("apply committed index %d: %w",entry.Index,err)); return
+			if _, err := r.fsm.Apply(entry); err != nil {
+				r.failStable(fmt.Errorf("apply committed index %d: %w", entry.Index, err))
+				return
 			}
 		}
 		r.log.appliedIndex = nextIdx
 
-		if ch, ok := r.proposeWaiters[nextIdx]; ok {
-			close(ch)
-			delete(r.proposeWaiters, nextIdx)
-		}
+		r.finishProposal(nextIdx, nil)
 	}
 }
