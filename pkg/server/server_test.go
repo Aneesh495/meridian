@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,5 +144,27 @@ func TestServer_MultiNodeFailover(t *testing.T) {
 	}
 	if string(got) != "surviving:val" {
 		t.Fatalf("expected surviving:val, got %s", got)
+	}
+}
+
+// A peer configuration must not silently create isolated local storage nodes.
+func TestServerRejectsUnsupportedRemotePeers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "should-not-be-created")
+	cfg := DefaultConfig(1, "127.0.0.1:0")
+	cfg.DataDir = dir
+	cfg.Peers[2] = "127.0.0.1:1"
+	node, err := NewNode(cfg)
+	if err == nil {
+		// The old constructor starts no server, but opens local storage.
+		if node != nil {
+			_ = node.Storage().Close()
+		}
+		t.Fatal("accepted remote peer configuration without a remote replication transport")
+	}
+	if node != nil || !strings.Contains(err.Error(), "peer") {
+		t.Fatalf("expected explicit peer error, got node=%v err=%v", node, err)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("unsupported peer configuration must fail before opening local data: %v", statErr)
 	}
 }
