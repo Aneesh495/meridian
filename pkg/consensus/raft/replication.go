@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"sort"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -76,6 +77,41 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 		return reply
 	}
 
+	// Validate the complete proposed sequence before any truncation or append.
+	// The index is a wire uint64; never allow the successor to wrap.
+	lastNewIndex := args.PrevLogIndex
+	lastNewTerm := args.PrevLogTerm
+	for _, entry := range args.Entries {
+		if lastNewIndex == ^core.Index(0) || entry.Index != lastNewIndex+1 ||
+			entry.Term == 0 || entry.Term < lastNewTerm || entry.Term > args.Term {
+			reply.RejectReason = "invalid entry sequence"
+			return reply
+		}
+		lastNewIndex, lastNewTerm = entry.Index, entry.Term
+		if entry.Index <= r.log.LastIndex() {
+			existingTerm, err := r.log.Term(entry.Index)
+			if err != nil {
+				reply.RejectReason = "missing existing entry"
+				return reply
+			}
+			if existingTerm != entry.Term {
+				if entry.Index <= r.log.commitIndex {
+					reply.RejectReason = "conflict with committed entry"
+					return reply
+				}
+			} else {
+				// Same index and term must identify the same command. Do not
+				// acknowledge a contradictory payload as an accepted entry.
+				existing, err := r.log.Slice(entry.Index, 1)
+				if err != nil || len(existing) != 1 ||
+					existing[0].Type != entry.Type || !bytes.Equal(existing[0].Data, entry.Data) {
+					reply.RejectReason = "conflicting command at matching term"
+					return reply
+				}
+			}
+		}
+	}
+
 	for _, entry := range args.Entries {
 		if entry.Index <= r.log.LastIndex() {
 			existingTerm, _ := r.log.Term(entry.Index)
@@ -88,18 +124,19 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 		}
 	}
 
-	if args.LeaderCommit > r.log.commitIndex {
-		lastNewIndex := args.PrevLogIndex + core.Index(len(args.Entries))
-		if args.LeaderCommit < lastNewIndex {
-			r.log.commitIndex = args.LeaderCommit
-		} else {
-			r.log.commitIndex = lastNewIndex
-		}
+	// Delayed or overlapping RPCs may cover only an older matched prefix.
+	// The local committed frontier is monotone regardless of their arrival.
+	target := args.LeaderCommit
+	if target > lastNewIndex {
+		target = lastNewIndex
+	}
+	if target > r.log.commitIndex {
+		r.log.commitIndex = target
 		r.applyEntries()
 	}
 
 	reply.Success = true
-	reply.MatchIndex = args.PrevLogIndex + core.Index(len(args.Entries))
+	reply.MatchIndex = lastNewIndex
 	return reply
 }
 
