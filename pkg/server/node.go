@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type MeridianNode struct {
 	handler     *Handler
 	server      *Server
 	running     bool
+	closed      bool
 }
 
 type localLookup struct {
@@ -107,37 +109,39 @@ func (n *MeridianNode) Start() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	if n.closed {
+		return core.ErrClosed
+	}
 	if n.running {
 		return nil
 	}
-
-	n.multiraft.Start()
-	n.swim.Start()
 
 	if err := n.server.Start(); err != nil {
 		return err
 	}
 
+	n.multiraft.Start()
+	n.swim.Start()
+
 	n.running = true
 	return nil
 }
 
-// Stop gracefully shuts down all node subsystems.
+// Stop permanently closes all node subsystems, including a node not yet started.
 func (n *MeridianNode) Stop() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if !n.running {
+	if n.closed {
 		return nil
 	}
+	n.closed = true
+	n.running = false
 
-	_ = n.server.Stop()
+	serverErr := n.server.Stop()
 	n.swim.Stop()
 	n.multiraft.Stop()
-	_ = n.storage.Close()
-
-	n.running = false
-	return nil
+	return errors.Join(serverErr, n.storage.Close())
 }
 
 // NodeID returns the identifier of this cluster node.
