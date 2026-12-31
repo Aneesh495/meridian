@@ -2,6 +2,7 @@ package raft
 
 import (
 	"bytes"
+	"fmt"
 	"sort"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -9,6 +10,7 @@ import (
 )
 
 func (r *Node) broadcastAppendEntries() {
+	if r.storageErr != nil || r.stopped || r.role != core.RoleLeader { return }
 	for _, p := range r.cfg.Peers {
 		r.sendAppendEntries(p)
 	}
@@ -49,6 +51,7 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 		MatchIndex: 0,
 	}
 
+	if r.storageErr != nil { reply.RejectReason = "stable state unavailable"; return reply }
 	if args.Term < r.term {
 		reply.RejectReason = "stale term"
 		return reply
@@ -58,6 +61,7 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 	if args.Term > r.term {
 		r.term = args.Term
 		r.votedFor = 0
+		if !r.persistState() { reply.RejectReason = "stable state unavailable"; return reply }
 	}
 	// Stepping down in the same term cannot erase a previously cast vote.
 	r.role = core.RoleFollower
@@ -112,15 +116,18 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 		}
 	}
 
+	changed := false
 	for _, entry := range args.Entries {
 		if entry.Index <= r.log.LastIndex() {
 			existingTerm, _ := r.log.Term(entry.Index)
 			if existingTerm != entry.Term {
 				r.log.Truncate(entry.Index)
 				r.log.Append(entry)
+				changed = true
 			}
 		} else {
 			r.log.Append(entry)
+			changed = true
 		}
 	}
 
@@ -132,8 +139,11 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 	}
 	if target > r.log.commitIndex {
 		r.log.commitIndex = target
-		r.applyEntries()
+		changed = true
 	}
+	if changed && !r.persistState() { reply.RejectReason = "stable state unavailable"; return reply }
+	r.applyEntries()
+	if r.storageErr != nil { reply.RejectReason = "stable state unavailable"; return reply }
 
 	reply.Success = true
 	reply.MatchIndex = lastNewIndex
@@ -146,6 +156,8 @@ func (r *Node) handleAppendEntriesReply(from core.NodeID, reply *protocol.Append
 		r.role = core.RoleFollower
 		r.votedFor = 0
 		r.leaderID = 0
+		r.isPreVote = false
+		r.persistState()
 		return
 	}
 
@@ -201,7 +213,9 @@ func (r *Node) checkCommitQuorum() {
 		medianTerm, err := r.log.Term(median)
 		if err == nil && medianTerm == r.term {
 			r.log.commitIndex = median
+			if !r.persistState() { return }
 			r.applyEntries()
+			if r.storageErr != nil { return }
 			r.renewLeaderLease()
 		}
 	}
@@ -217,7 +231,9 @@ func (r *Node) applyEntries() {
 
 		entry := entries[0]
 		if r.fsm != nil && len(entry.Data) > 0 {
-			_, _ = r.fsm.Apply(entry)
+			if _, err := r.fsm.Apply(entry); err != nil && r.stablePath != "" {
+				r.failStable(fmt.Errorf("apply committed index %d: %w",entry.Index,err)); return
+			}
 		}
 		r.log.appliedIndex = nextIdx
 

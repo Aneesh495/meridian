@@ -68,7 +68,10 @@ func (l *Log) Term(idx core.Index) (core.Term, error) {
 func (l *Log) Append(entries ...protocol.RaftLogEntry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entries = append(l.entries, entries...)
+	for _, entry := range entries {
+		entry.Data = append([]byte(nil), entry.Data...)
+		l.entries = append(l.entries, entry)
+	}
 }
 
 // Truncate drops all entries starting from index onwards (used during log conflict resolution).

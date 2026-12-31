@@ -9,7 +9,7 @@
 |_|  |_|\___|_|  |_|\__,_|_|\__,_|_| |_|
 ```
 
-**Distributed Linearizable State Machine and Durable Execution Fabric in Pure Go.**
+**Pure-Go distributed-systems prototype combining consensus, transactional storage, workflow execution and query processing.**
 
 Zero external dependencies. Verified via Deterministic Simulation Testing (DST) and Wing and Gong (WGL) linearizability checking.
 
@@ -17,7 +17,7 @@ Zero external dependencies. Verified via Deterministic Simulation Testing (DST) 
 
 ## Highlights
 
-* **Consensus Fabric**: Multi-Raft state machine supporting dynamic range-partitioned shards, Pre-Vote disruption prevention, pipelined asynchronous log replication, log compaction snapshots, and bounded leader leases for sub-microsecond linearizable local reads.
+* **Consensus Fabric**: Raft election and replication state machine, range routing, and local log compaction. An opt-in [local durable Raft mode](docs/RAFT_DURABILITY.md) persists term, vote, log and snapshots before acknowledgement; the current server/simulation paths are not a verified multi-host durable Raft deployment.
 * **Distributed Transactions**: Two-Phase Commit (2PC) with primary lock coordination, snapshot isolation at Hybrid Logical Clock (HLC) timestamps, and Wound-Wait deadlock prevention guaranteeing an acyclic wait-for graph.
 * **Storage Engine**: Segmented append-only Write-Ahead Log (WAL) with Castagnoli CRC32-C validation, an in-memory Adaptive Radix Tree (ART Node4, Node16, Node48, Node256) with path compression, direct-mapped block cache, and Multi-Version Concurrency Control (MVCC) with inverted timestamp key sorting.
 * **Durable Workflows**: Code-as-history deterministic replay runtime, four-level hierarchical timing wheel ($O(1)$ timer scheduling and tick cascading), promises and futures combinators (`All`, `Any`), and native Saga orchestration with automatic reverse LIFO compensation.

@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"math/rand"
 	"time"
 
@@ -10,6 +11,8 @@ import (
 
 // startPreVote sends pre-vote inquiries to verify if this node can win an election without bumping term.
 func (r *Node) startPreVote() {
+	if r.storageErr != nil || r.stopped { return }
+	if r.term == ^core.Term(0) { r.failStable(errors.New("term exhausted")); return }
 	r.isPreVote = true
 	// A pre-vote probes viability without entering a new election term.
 	r.votes = make(map[core.NodeID]bool)
@@ -35,6 +38,8 @@ func (r *Node) startPreVote() {
 
 // startElection increments the term, transitions to Candidate, votes for self, and requests votes.
 func (r *Node) startElection() {
+	if r.storageErr != nil || r.stopped { return }
+	if r.term == ^core.Term(0) { r.failStable(errors.New("term exhausted")); return }
 	r.isPreVote = false
 	r.term++
 	r.role = core.RoleCandidate
@@ -43,6 +48,7 @@ func (r *Node) startElection() {
 	r.votes = make(map[core.NodeID]bool)
 	r.votes[r.cfg.NodeID] = true
 	r.resetElectionDeadline()
+	if !r.persistState() { return }
 
 	lastLogIndex := r.log.LastIndex()
 	lastLogTerm := r.log.LastTerm()
@@ -63,6 +69,7 @@ func (r *Node) startElection() {
 
 // handleRequestVote evaluates incoming vote requests according to Raft election safety rules.
 func (r *Node) handleRequestVote(args *protocol.RequestVoteArgs) *protocol.RequestVoteReply {
+	prevTerm, prevVote := r.term, r.votedFor
 	if args.Term > r.term && !args.IsPreVote {
 		r.term = args.Term
 		r.role = core.RoleFollower
@@ -77,8 +84,16 @@ func (r *Node) handleRequestVote(args *protocol.RequestVoteArgs) *protocol.Reque
 		LeaderID:    r.leaderID,
 	}
 
-	if args.Term < r.term {
-		return reply
+	defer func() {
+		if (r.term != prevTerm || r.votedFor != prevVote) && !r.persistState() {
+			reply.VoteGranted = false
+		}
+	}()
+	if r.storageErr != nil || args.Term < r.term { return reply }
+	if r.stablePath != "" {
+		known := args.CandidateID == r.cfg.NodeID
+		for _, peer := range r.cfg.Peers { if peer == args.CandidateID { known = true } }
+		if !known { return reply }
 	}
 
 	canVote := false
@@ -124,6 +139,7 @@ func (r *Node) handleRequestVoteReply(from core.NodeID, reply *protocol.RequestV
 		r.isPreVote = false
 		r.votedFor = 0
 		r.leaderID = 0
+		r.persistState()
 		return
 	}
 
@@ -172,6 +188,7 @@ func (r *Node) becomeLeader() {
 	r.renewLeaderLease()
 
 	lastIdx := r.log.LastIndex()
+	if lastIdx == ^core.Index(0) { r.failStable(errors.New("log index exhausted")); return }
 	for _, p := range r.cfg.Peers {
 		r.progress[p] = &Progress{
 			MatchIndex: 0,
@@ -186,6 +203,7 @@ func (r *Node) becomeLeader() {
 		Data:  nil,
 	}
 	r.log.Append(noop)
+	if !r.persistState() { return }
 	// A one-member cluster has already reached a strict majority.
 	r.checkCommitQuorum()
 	r.broadcastAppendEntries()
