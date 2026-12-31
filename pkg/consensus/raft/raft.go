@@ -188,6 +188,7 @@ func (r *Node) Propose(op core.OpType, data []byte) (core.Index, error) {
 	waiter := make(chan struct{})
 	r.proposeWaiters[index] = waiter
 
+	r.checkCommitQuorum()
 	r.broadcastAppendEntries()
 	return index, nil
 }

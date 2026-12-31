@@ -11,7 +11,7 @@ import (
 // startPreVote sends pre-vote inquiries to verify if this node can win an election without bumping term.
 func (r *Node) startPreVote() {
 	r.isPreVote = true
-	r.role = core.RoleCandidate
+	// A pre-vote probes viability without entering a new election term.
 	r.votes = make(map[core.NodeID]bool)
 	r.votes[r.cfg.NodeID] = true
 	r.resetElectionDeadline()
@@ -66,6 +66,7 @@ func (r *Node) handleRequestVote(args *protocol.RequestVoteArgs) *protocol.Reque
 	if args.Term > r.term && !args.IsPreVote {
 		r.term = args.Term
 		r.role = core.RoleFollower
+		r.isPreVote = false
 		r.votedFor = 0
 		r.leaderID = 0
 	}
@@ -82,6 +83,11 @@ func (r *Node) handleRequestVote(args *protocol.RequestVoteArgs) *protocol.Reque
 
 	canVote := false
 	if args.IsPreVote {
+		// A fresh leader prevents a disconnected peer from needlessly raising the term.
+		if args.Term <= r.term || r.role == core.RoleLeader ||
+			(r.leaderID != 0 && r.Now().Before(r.electionDeadline)) {
+			return reply
+		}
 		canVote = true
 	} else {
 		canVote = (r.votedFor == 0 || r.votedFor == args.CandidateID)
@@ -121,7 +127,17 @@ func (r *Node) handleRequestVoteReply(from core.NodeID, reply *protocol.RequestV
 		return
 	}
 
-	if r.role != core.RoleCandidate || reply.Term != r.term {
+	if reply.Term != r.term || (r.role != core.RoleCandidate && !r.isPreVote) || r.role == core.RoleLeader {
+		return
+	}
+	knownPeer := false
+	for _, peer := range r.cfg.Peers {
+		if peer == from {
+			knownPeer = true
+			break
+		}
+	}
+	if !knownPeer {
 		return
 	}
 
@@ -170,6 +186,8 @@ func (r *Node) becomeLeader() {
 		Data:  nil,
 	}
 	r.log.Append(noop)
+	// A one-member cluster has already reached a strict majority.
+	r.checkCommitQuorum()
 	r.broadcastAppendEntries()
 }
 
