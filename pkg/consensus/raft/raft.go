@@ -2,6 +2,7 @@ package raft
 
 import (
 	"errors"
+	"os"
 	"sync"
 	"time"
 
@@ -36,6 +37,9 @@ type Node struct {
 	timeSource       func() time.Time
 	stopChan         chan struct{}
 	stopped          bool
+	stablePath       string
+	stableLock       *os.File
+	storageErr       error
 }
 
 // SetTimeSource configures an explicit physical or virtual time provider.
@@ -86,6 +90,10 @@ func (r *Node) Stop() {
 	if !r.stopped {
 		r.stopped = true
 		close(r.stopChan)
+		if r.stableLock != nil {
+			_ = r.stableLock.Close()
+			r.stableLock = nil
+		}
 	}
 }
 
@@ -108,6 +116,7 @@ func (r *Node) Tick() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.stopped || r.storageErr != nil { return }
 	now := r.Now()
 
 	switch r.role {
@@ -130,6 +139,8 @@ func (r *Node) Step(from core.NodeID, msgType protocol.MsgType, payload []byte) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.stopped { return errors.New("raft: node stopped") }
+	if r.storageErr != nil { return r.storageErr }
 	switch msgType {
 	case protocol.MsgRequestVote:
 		args, err := protocol.DecodeRequestVoteArgs(payload)
@@ -137,6 +148,7 @@ func (r *Node) Step(from core.NodeID, msgType protocol.MsgType, payload []byte) 
 			return err
 		}
 		reply := r.handleRequestVote(args)
+		if r.storageErr != nil { return r.storageErr }
 		replyBytes := protocol.EncodeRequestVoteReply(reply)
 		_ = r.transport.Send(r.cfg.NodeID, args.CandidateID, protocol.MsgRequestVoteResp, replyBytes)
 
@@ -153,6 +165,7 @@ func (r *Node) Step(from core.NodeID, msgType protocol.MsgType, payload []byte) 
 			return err
 		}
 		reply := r.handleAppendEntries(args)
+		if r.storageErr != nil { return r.storageErr }
 		replyBytes := protocol.EncodeAppendEntriesReply(reply)
 		_ = r.transport.Send(r.cfg.NodeID, args.LeaderID, protocol.MsgAppendEntriesResp, replyBytes)
 
@@ -164,7 +177,7 @@ func (r *Node) Step(from core.NodeID, msgType protocol.MsgType, payload []byte) 
 		r.handleAppendEntriesReply(from, reply)
 	}
 
-	return nil
+	return r.storageErr
 }
 
 // Propose appends a client mutation entry to the replicated log.
@@ -172,23 +185,27 @@ func (r *Node) Propose(op core.OpType, data []byte) (core.Index, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.role != core.RoleLeader {
+	if r.storageErr != nil { return 0, r.storageErr }
+	if r.stopped || r.role != core.RoleLeader {
 		return 0, core.ErrNotLeader
 	}
 
+	if r.log.LastIndex() == ^core.Index(0) { return 0, errors.New("raft: log index exhausted") }
 	index := r.log.LastIndex() + 1
 	entry := protocol.RaftLogEntry{
 		Term:  r.term,
 		Index: index,
 		Type:  op,
-		Data:  data,
+		Data:  append([]byte(nil), data...),
 	}
 
 	r.log.Append(entry)
+	if !r.persistState() { return 0, r.storageErr }
 	waiter := make(chan struct{})
 	r.proposeWaiters[index] = waiter
 
 	r.checkCommitQuorum()
+	if r.storageErr != nil { return 0, r.storageErr }
 	r.broadcastAppendEntries()
 	return index, nil
 }
@@ -202,7 +219,9 @@ func (r *Node) ProposeWait(op core.OpType, data []byte, timeout time.Duration) e
 
 	r.mu.RLock()
 	waiter, exists := r.proposeWaiters[index]
+	stableErr := r.storageErr
 	r.mu.RUnlock()
+	if stableErr != nil { return stableErr }
 
 	if !exists {
 		return nil

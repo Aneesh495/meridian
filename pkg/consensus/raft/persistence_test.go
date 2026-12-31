@@ -18,8 +18,8 @@ func (w *durableWire) Broadcast(_ core.NodeID, _ []core.NodeID, kind protocol.Ms
 
 func openDurableFixture(t *testing.T, path string, fsm StateMachine, wire Transport, peers []core.NodeID) *Node {
  t.Helper()
- // The volatile constructor is the baseline: a fresh process has no stable state.
- return NewNode(DefaultConfig(1, peers), fsm, wire)
+ n,err := OpenPersistentNode(DefaultConfig(1, peers),fsm,wire,path)
+ if err!=nil { t.Fatal(err) }; return n
 }
 func entryData(t *testing.T, key, value string) []byte {
  t.Helper(); data, err := json.Marshal(map[string]any{"k":key,"v":[]byte(value)})
@@ -87,4 +87,16 @@ func TestPersistenceFailureCannotSendPositiveReply(t *testing.T) {
  args:=&protocol.RequestVoteArgs{Term:8,CandidateID:2}
  err:=n.Step(2,protocol.MsgRequestVote,protocol.EncodeRequestVoteArgs(args))
  if err==nil || len(wire.messages)!=0 { t.Fatalf("stable write failure not fail-closed: %v, sent=%v",err,wire.messages) }
+}
+
+func TestStableImageRejectsCorruptionAndConcurrentOpen(t *testing.T) {
+ path:=filepath.Join(t.TempDir(),"state.json")
+ cfg:=DefaultConfig(1,nil)
+ n:=openDurableFixture(t,path,NewKeyValueFSM(),&durableWire{},nil)
+ if other,err:=OpenPersistentNode(cfg,NewKeyValueFSM(),&durableWire{},path); err==nil { other.Stop();t.Fatal("second writer accepted") }
+ n.Stop()
+ data,err:=os.ReadFile(path);if err!=nil { t.Fatal(err) }
+ data[len(data)/2]^=1
+ if err=os.WriteFile(path,data,0600);err!=nil { t.Fatal(err) }
+ if other,err:=OpenPersistentNode(cfg,NewKeyValueFSM(),&durableWire{},path);err==nil { other.Stop(); t.Fatal("corrupted image was accepted") }
 }

@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/protocol"
 )
@@ -10,7 +11,9 @@ func (r *Node) TakeSnapshot() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.fsm == nil {
+	if r.storageErr != nil { return r.storageErr }
+	if r.stopped { return errors.New("raft: node stopped") }
+	if r.fsm == nil || r.log.appliedIndex == 0 {
 		return nil
 	}
 
@@ -21,10 +24,11 @@ func (r *Node) TakeSnapshot() error {
 
 	r.snapshotData = snapshotBytes
 	r.snapshotIndex = r.log.appliedIndex
-	r.snapshotTerm, _ = r.log.Term(r.snapshotIndex)
-
-	// Compact log up to appliedIndex
-	return r.log.Compact(r.snapshotIndex, r.snapshotTerm)
+	r.snapshotTerm, err = r.log.Term(r.snapshotIndex)
+	if err != nil { return err }
+	if err := r.log.Compact(r.snapshotIndex, r.snapshotTerm); err != nil { return err }
+	if !r.persistState() { return r.storageErr }
+	return nil
 }
 
 func (r *Node) sendInstallSnapshot(to core.NodeID) {
@@ -53,6 +57,11 @@ func (r *Node) handleInstallSnapshot(args *protocol.InstallSnapshotArgs) *protoc
 		BytesAccepted: uint64(len(args.Data)),
 	}
 
+	// The local stable-image mode does not yet implement network snapshot receipt.
+	if r.stablePath != "" {
+		reply.BytesAccepted = 0
+		return reply
+	}
 	if args.Term < r.term {
 		return reply
 	}
