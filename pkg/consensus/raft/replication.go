@@ -54,12 +54,15 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 	}
 
 	r.resetElectionDeadline()
-	if args.Term > r.term || r.role != core.RoleFollower {
+	if args.Term > r.term {
 		r.term = args.Term
-		r.role = core.RoleFollower
 		r.votedFor = 0
 	}
+	// Stepping down in the same term cannot erase a previously cast vote.
+	r.role = core.RoleFollower
+	r.isPreVote = false
 	r.leaderID = args.LeaderID
+	reply.Term = r.term
 
 	prevTerm, err := r.log.Term(args.PrevLogIndex)
 	if err != nil {
@@ -119,6 +122,9 @@ func (r *Node) handleAppendEntriesReply(from core.NodeID, reply *protocol.Append
 	}
 
 	if reply.Success {
+		if reply.MatchIndex > r.log.LastIndex() {
+			return
+		}
 		if reply.MatchIndex > prog.MatchIndex {
 			prog.MatchIndex = reply.MatchIndex
 			prog.NextIndex = reply.MatchIndex + 1
@@ -134,15 +140,24 @@ func (r *Node) handleAppendEntriesReply(from core.NodeID, reply *protocol.Append
 }
 
 func (r *Node) checkCommitQuorum() {
+	if r.role != core.RoleLeader {
+		return
+	}
 	matchIndexes := make([]uint64, 0, len(r.cfg.Peers)+1)
 	matchIndexes = append(matchIndexes, uint64(r.log.LastIndex()))
-	for _, prog := range r.progress {
-		matchIndexes = append(matchIndexes, uint64(prog.MatchIndex))
+	for _, peer := range r.cfg.Peers {
+		var match core.Index
+		if prog := r.progress[peer]; prog != nil {
+			match = prog.MatchIndex
+		}
+		matchIndexes = append(matchIndexes, uint64(match))
 	}
 
 	sort.Slice(matchIndexes, func(i, j int) bool { return matchIndexes[i] < matchIndexes[j] })
 
-	quorumIdx := len(matchIndexes) / 2
+	// For ascending indices, the quorum-th largest is at N - (floor(N/2)+1).
+	quorum := len(matchIndexes)/2 + 1
+	quorumIdx := len(matchIndexes) - quorum
 	median := core.Index(matchIndexes[quorumIdx])
 
 	if median > r.log.commitIndex {
