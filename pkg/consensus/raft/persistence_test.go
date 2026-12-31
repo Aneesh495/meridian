@@ -100,3 +100,24 @@ func TestStableImageRejectsCorruptionAndConcurrentOpen(t *testing.T) {
  if err=os.WriteFile(path,data,0600);err!=nil { t.Fatal(err) }
  if other,err:=OpenPersistentNode(cfg,NewKeyValueFSM(),&durableWire{},path);err==nil { other.Stop(); t.Fatal("corrupted image was accepted") }
 }
+
+func TestAppendWriteFailureLeavesPriorImageAndNoResponse(t *testing.T) {
+ parent:=t.TempDir()
+ dir:=filepath.Join(parent,"active")
+ if err:=os.Mkdir(dir,0700);err!=nil { t.Fatal(err) }
+ path:=filepath.Join(dir,"state.json")
+ wire:=&durableWire{}
+ n:=openDurableFixture(t,path,nil,wire,[]core.NodeID{2})
+ if !n.handleRequestVote(&protocol.RequestVoteArgs{Term:8,CandidateID:2}).VoteGranted { t.Fatal("vote not recorded") }
+ saved:=filepath.Join(parent,"saved")
+ if err:=os.Rename(dir,saved);err!=nil { t.Fatal(err) }
+ args:=&protocol.AppendEntriesArgs{Term:8,LeaderID:2,LeaderCommit:1,Entries:[]protocol.RaftLogEntry{
+  {Term:8,Index:1,Type:core.OpPut,Data:entryData(t,"key","value")},
+ }}
+ err:=n.Step(2,protocol.MsgAppendEntries,protocol.EncodeAppendEntriesArgs(args))
+ if err==nil || len(wire.messages)!=0 { t.Fatalf("append failure acknowledged: %v messages=%v",err,wire.messages) }
+ n.Stop()
+ n=openDurableFixture(t,filepath.Join(saved,"state.json"),NewKeyValueFSM(),wire,[]core.NodeID{2})
+ defer n.Stop()
+ if n.Term()!=8 || n.votedFor!=2 || n.log.LastIndex()!=0 || n.log.commitIndex!=0 { t.Fatal("failed append changed prior stable image") }
+}
