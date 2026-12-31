@@ -56,12 +56,12 @@ func (l *Log) Term(idx core.Index) (core.Term, error) {
 		return 0, core.ErrLogCompacted
 	}
 
-	offset := int(idx - l.compactIndex)
-	if offset >= len(l.entries) {
+	offset := idx - l.compactIndex
+	if offset >= core.Index(len(l.entries)) {
 		return 0, core.ErrNotFound
 	}
 
-	return l.entries[offset].Term, nil
+	return l.entries[int(offset)].Term, nil
 }
 
 // Append appends a slice of entries to the log.
@@ -76,13 +76,13 @@ func (l *Log) Truncate(from core.Index) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if from <= l.compactIndex {
+	if from <= l.compactIndex || from <= l.commitIndex {
 		return
 	}
 
-	offset := int(from - l.compactIndex)
-	if offset < len(l.entries) {
-		l.entries = l.entries[:offset]
+	offset := from - l.compactIndex
+	if offset < core.Index(len(l.entries)) {
+		l.entries = l.entries[:int(offset)]
 	}
 }
 
@@ -95,15 +95,16 @@ func (l *Log) Slice(fromIndex core.Index, max int) ([]protocol.RaftLogEntry, err
 		return nil, core.ErrLogCompacted
 	}
 
-	offset := int(fromIndex - l.compactIndex)
-	if offset >= len(l.entries) {
+	distance := fromIndex - l.compactIndex
+	if distance >= core.Index(len(l.entries)) || max <= 0 {
 		return nil, nil
 	}
 
-	end := offset + max
-	if end > len(l.entries) {
-		end = len(l.entries)
+	offset := int(distance)
+	if max > len(l.entries)-offset {
+		max = len(l.entries)-offset
 	}
+	end := offset + max
 
 	res := make([]protocol.RaftLogEntry, end-offset)
 	copy(res, l.entries[offset:end])
@@ -119,10 +120,11 @@ func (l *Log) Compact(toIndex core.Index, term core.Term) error {
 		return nil
 	}
 
-	offset := int(toIndex - l.compactIndex)
-	if offset >= len(l.entries) {
+	distance := toIndex - l.compactIndex
+	if distance >= core.Index(len(l.entries)) {
 		l.entries = []protocol.RaftLogEntry{{Term: term, Index: toIndex}}
 	} else {
+		offset := int(distance)
 		remaining := make([]protocol.RaftLogEntry, len(l.entries)-offset)
 		copy(remaining, l.entries[offset:])
 		remaining[0] = protocol.RaftLogEntry{Term: term, Index: toIndex}
