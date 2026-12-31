@@ -35,6 +35,29 @@ func NewCoordinator(clock *hlc.Clock, lookup StorageLookup, ww *WoundWaitEngine)
 	}
 }
 
+// resolveParticipant treats a successful lookup without a participant as a
+// routing failure rather than passing a nil pointer into a phase handler.
+func (c *Coordinator) resolveParticipant(key []byte) (*Participant, error) {
+	part, err := c.lookup.GetParticipant(key)
+	if err != nil {
+		return nil, fmt.Errorf("resolve transaction participant: %w", err)
+	}
+	if part == nil {
+		return nil, errors.New("no participant for transaction key")
+	}
+	return part, nil
+}
+
+func phaseFailure(phase string, err error, responsePresent bool, detail string) error {
+	if err != nil {
+		return fmt.Errorf("%s failed: %w", phase, err)
+	}
+	if !responsePresent {
+		return fmt.Errorf("%s failed: missing response", phase)
+	}
+	return fmt.Errorf("%s failed: %s", phase, detail)
+}
+
 // Begin initializes a new distributed transaction.
 func (c *Coordinator) Begin(opts Options) *Transaction {
 	startTS := c.clock.Now()
@@ -115,7 +138,7 @@ func (tx *Transaction) Get(key []byte) ([]byte, error) {
 	}
 	tx.mu.Unlock()
 
-	part, err := tx.coord.lookup.GetParticipant(key)
+	part, err := tx.coord.resolveParticipant(key)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +182,7 @@ func (tx *Transaction) Commit() error {
 	var primaryPart *Participant
 
 	for _, mut := range tx.writes {
-		part, err := tx.coord.lookup.GetParticipant(mut.Key)
+		part, err := tx.coord.resolveParticipant(mut.Key)
 		if err != nil {
 			return err
 		}
@@ -181,9 +204,13 @@ func (tx *Transaction) Commit() error {
 	}
 
 	resp, err := primaryPart.HandlePrewrite(prewriteReq)
-	if err != nil || !resp.Success {
+	if err != nil || resp == nil || !resp.Success {
 		_ = tx.rollbackLocked(mutationsByPart)
-		return fmt.Errorf("primary prewrite failed: %v (err: %s)", err, resp.Error)
+		detail := ""
+		if resp != nil {
+			detail = resp.Error
+		}
+		return phaseFailure("primary prewrite", err, resp != nil, detail)
 	}
 
 	// Prewrite secondaries
@@ -200,9 +227,13 @@ func (tx *Transaction) Commit() error {
 			Mutations:   muts,
 		}
 		resp, err := part.HandlePrewrite(secReq)
-		if err != nil || !resp.Success {
+		if err != nil || resp == nil || !resp.Success {
 			_ = tx.rollbackLocked(mutationsByPart)
-			return fmt.Errorf("secondary prewrite failed: %v", err)
+			detail := ""
+			if resp != nil {
+				detail = resp.Error
+			}
+			return phaseFailure("secondary prewrite", err, resp != nil, detail)
 		}
 	}
 
@@ -216,9 +247,13 @@ func (tx *Transaction) Commit() error {
 	}
 
 	commitResp, err := primaryPart.HandleCommit(commitReq)
-	if err != nil || !commitResp.Success {
+	if err != nil || commitResp == nil || !commitResp.Success {
 		_ = tx.rollbackLocked(mutationsByPart)
-		return fmt.Errorf("primary commit failed: %w", err)
+		detail := ""
+		if commitResp != nil {
+			detail = commitResp.Error
+		}
+		return phaseFailure("primary commit", err, commitResp != nil, detail)
 	}
 
 	// Primary committed! Transaction is now officially committed.
@@ -255,14 +290,17 @@ func (tx *Transaction) Rollback() error {
 	}
 
 	mutationsByPart := make(map[*Participant][]Mutation)
+	var routeErr error
 	for _, mut := range tx.writes {
-		part, err := tx.coord.lookup.GetParticipant(mut.Key)
-		if err == nil {
-			mutationsByPart[part] = append(mutationsByPart[part], mut)
+		part, err := tx.coord.resolveParticipant(mut.Key)
+		if err != nil {
+			routeErr = errors.Join(routeErr, err)
+			continue
 		}
+		mutationsByPart[part] = append(mutationsByPart[part], mut)
 	}
 
-	return tx.rollbackLocked(mutationsByPart)
+	return errors.Join(routeErr, tx.rollbackLocked(mutationsByPart))
 }
 
 func (tx *Transaction) rollbackLocked(mutationsByPart map[*Participant][]Mutation) error {
