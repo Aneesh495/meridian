@@ -25,33 +25,30 @@ flowchart TD
 
 ## 1. Segmented Write-Ahead Log (WAL) Format
 
-WAL records are written sequentially to immutable segmented files named according to their base index:
-
-```
-<data-dir>/wal/
-  ├── segment-00000000000000000001.log
-  ├── segment-00000000000000005001.log
-  └── segment-00000000000000010001.log (active)
-```
+The local segment writer creates files named by monotonically increasing segment ID, for example `0000000000000001.wal`. Each segment begins with sixteen bytes: four-byte magic `0x4D57414C` (MWAL), eight-byte segment ID, and four reserved bytes.
 
 ### Binary Record Layout
 
-Every log record is serialized with a 25-byte fixed header followed by a variable-length payload:
+Every record is a 25-byte fixed header followed by a variable-length payload. All multi-byte values use big-endian encoding.
 
-```
-+---------------+---------------+---------------+---------------+---------------+
-| Magic (2B)    | OpType (1B)   | Term (8B)     | Index (8B)    | Length (2B)   |
-+---------------+---------------+---------------+---------------+---------------+
-| CRC32-C (4B)  | Payload Data (Length Bytes)...                                |
-+---------------+---------------------------------------------------------------+
-```
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 4 | Payload length (uint32) |
+| 4 | 1 | Operation type |
+| 5 | 8 | Term (uint64) |
+| 13 | 8 | Index (uint64) |
+| 21 | 4 | CRC32-C of payload |
+| 25 | length | Payload |
 
-* **Magic Bytes (0x4D, 0x57)**: Identifies the file format ("MW" for Meridian WAL).
-* **OpType (1 Byte)**: Operation type code (`0x01` Put, `0x02` Delete, `0x03` Batch).
-* **Term (8 Bytes, uint64 big-endian)**: Raft consensus term.
-* **Index (8 Bytes, uint64 big-endian)**: Raft log index.
-* **Length (2 Bytes, uint16 big-endian)**: Byte count of subsequent payload data.
-* **CRC32-C (4 Bytes, uint32 big-endian)**: Castagnoli polynomial checksum computed over header and payload.
+`pkg/storage/wal/writer.go` and `reader.go` share this exact layout. The Castagnoli checksum covers payload bytes only, including the empty payload. It does **not** authenticate the header, so header corruption that resembles a torn payload cannot in general be distinguished from an interrupted write.
+
+### Local recovery contract
+
+A sequential scan advances its offset only after reading and validating the complete record. The reader compares the declared length to the remaining segment bytes before allocating the payload. Clean EOF is the exact segment boundary; an incomplete header or payload has a separate error. A checksum mismatch is corruption, not a recoverable short write.
+
+`Recover` orders segment IDs numerically. It truncates only an incomplete record in the final segment, to the last verified offset, and syncs that repair. A checksum mismatch, incomplete nonfinal record or other I/O error returns an error without truncating the corrupt segment and closes opened handles. These are local file semantics, not proof of distributed durability, authenticated metadata, or crash-atomic multi-record batches. The reader's working payload storage is O(record length); the recovery result retains all successfully scanned records.
+
+`go test ./pkg/storage/wal -run TestRecoveryRepairsOnlyIncompleteFinalRecords` exercises partial headers and payloads, empty-record and middle-record checksum mismatches, and nonfinal truncation; it compares the actual on-disk bytes against the expected prefix or unchanged input.
 
 ---
 
