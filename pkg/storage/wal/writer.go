@@ -105,7 +105,8 @@ func (w *Writer) Append(rec Record) error {
 	return nil
 }
 
-// AppendBatch writes a slice of records atomically.
+// AppendBatch serializes the writes under one lock. A partial batch may persist on failure;
+// it is not a crash-atomic transaction.
 func (w *Writer) AppendBatch(records []Record) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

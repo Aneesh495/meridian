@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -115,5 +116,92 @@ func TestWALRecoveryTornWrite(t *testing.T) {
 
 	if len(result.Records) != 10 {
 		t.Fatalf("expected 10 records after torn write recovery, got %d", len(result.Records))
+	}
+}
+
+func TestRecoveryRepairsOnlyIncompleteFinalRecords(t *testing.T) {
+	for _, scenario := range []string{"partial header", "partial payload", "empty checksum", "middle checksum", "nonfinal partial header"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			seg, err := CreateSegment(dir, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := &Writer{currSegment: seg, maxSegSize: DefaultSegmentSize, syncMode: SyncEveryWrite}
+			if err := writer.Append(Record{Type: core.OpPut, Term: 1, Index: 1, Payload: []byte("first")}); err != nil {
+				t.Fatal(err)
+			}
+			prefix := seg.Size()
+			if err := writer.Append(Record{Type: core.OpPut, Term: 1, Index: 2}); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Append(Record{Type: core.OpPut, Term: 1, Index: 3, Payload: []byte("third")}); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.ReadFile(seg.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "partial header", "nonfinal partial header":
+				original = original[:prefix+10]
+			case "partial payload":
+				original = original[:len(original)-2]
+			case "empty checksum":
+				original[prefix+21] ^= 1
+			case "middle checksum":
+				original[SegmentHeaderSize+RecordHeaderSize] ^= 1
+			}
+			if err := os.WriteFile(seg.path, original, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "nonfinal partial header" {
+				next, err := CreateSegment(dir, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := next.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := Recover(dir)
+			if result != nil {
+				defer func() {
+					for _, s := range result.Segments {
+						_ = s.Close()
+					}
+				}()
+			}
+			actual, readErr := os.ReadFile(seg.path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if scenario == "partial header" || scenario == "partial payload" {
+				wantSize, wantCount := prefix, 1
+				if scenario == "partial payload" {
+					wantSize += RecordHeaderSize
+					wantCount++
+				}
+				if err != nil || result == nil || len(result.Records) != wantCount {
+					t.Errorf("expected %d valid records, got %v, %v", wantCount, result, err)
+				}
+				if !bytes.Equal(actual, original[:wantSize]) {
+					t.Errorf("repaired length = %d, expected %d", len(actual), wantSize)
+				}
+			} else {
+				if err == nil {
+					t.Error("corrupt or nonfinal record should fail recovery")
+				}
+				if scenario != "nonfinal partial header" && !errors.Is(err, core.ErrCRC32Mismatch) {
+					t.Errorf("expected checksum error, got %v", err)
+				}
+				if !bytes.Equal(actual, original) {
+					t.Error("failed recovery modified segment bytes")
+				}
+			}
+		})
 	}
 }
