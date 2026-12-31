@@ -59,7 +59,7 @@ func (p *Participant) HandlePrewrite(req *protocol.PrewriteRequest) (*protocol.P
 // HandleCommit processes Phase 2 commit: converts locks to committed MVCC versions.
 func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.CommitResponse, error) {
 	for _, key := range req.Keys {
-		if err := p.storage.CommitLock(key, req.CommitTS); err != nil {
+		if err := p.storage.CommitOwnedLock(key, req.TxnID, req.CommitTS); err != nil {
 			return &protocol.CommitResponse{
 				Success: false,
 				Error:   err.Error(),
@@ -74,7 +74,12 @@ func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.Commi
 // HandleRollback cleans up active locks when a transaction aborts.
 func (p *Participant) HandleRollback(req *protocol.RollbackRequest) (*protocol.RollbackResponse, error) {
 	for _, key := range req.Keys {
-		_ = p.storage.RollbackLock(key)
+		if err := p.storage.RollbackOwnedLock(key, req.TxnID); err != nil {
+			return &protocol.RollbackResponse{
+				Success: false,
+				Error:   err.Error(),
+			}, nil
+		}
 	}
 
 	p.woundWait.CleanTxn(req.TxnID)
