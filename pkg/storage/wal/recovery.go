@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,8 @@ type RecoveryResult struct {
 	Segments  []*Segment
 }
 
-// Recover scans and recovers all valid WAL entries from the given directory.
+// Recover scans all WAL segments and repairs only an incomplete final record.
+// Checksums and incomplete records before the final segment fail without truncation.
 func Recover(dir string) (*RecoveryResult, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -47,8 +49,16 @@ func Recover(dir string) (*RecoveryResult, error) {
 	var lastTerm core.Term
 	var lastIndex core.Index
 	var openedSegments []*Segment
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for _, seg := range openedSegments {
+				_ = seg.Close()
+			}
+		}
+	}()
 
-	for _, id := range segIDs {
+	for i, id := range segIDs {
 		seg, err := OpenSegment(dir, id, false)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open segment %d: %w", id, err)
@@ -62,9 +72,17 @@ func Recover(dir string) (*RecoveryResult, error) {
 				if err == io.EOF {
 					break
 				}
-				// Corrupted entry detected at tail: truncate segment to last valid offset
+				if i != len(segIDs)-1 || !errors.Is(err, io.ErrUnexpectedEOF) {
+					return nil, fmt.Errorf("recover segment %d: %w", id, err)
+				}
+				// Incomplete final record: preserve the last fully verified prefix.
 				validOffset := reader.Offset()
-				_ = seg.file.Truncate(validOffset)
+				if err := seg.file.Truncate(validOffset); err != nil {
+					return nil, fmt.Errorf("repair final segment %d: %w", id, err)
+				}
+				if err := seg.Sync(); err != nil {
+					return nil, fmt.Errorf("sync repaired segment %d: %w", id, err)
+				}
 				seg.size = uint64(validOffset)
 				break
 			}
@@ -79,6 +97,7 @@ func Recover(dir string) (*RecoveryResult, error) {
 		}
 	}
 
+	succeeded = true
 	return &RecoveryResult{
 		Records:   recovered,
 		LastTerm:  lastTerm,
