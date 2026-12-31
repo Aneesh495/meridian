@@ -3,8 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,7 +112,7 @@ func TestServer_KVCrud(t *testing.T) {
 	}
 }
 
-func TestServer_MultiNodeFailover(t *testing.T) {
+func TestServer_IndependentEndpointFallback(t *testing.T) {
 	node1 := createTestNode(t, 1, "127.0.0.1:0")
 	node2 := createTestNode(t, 2, "127.0.0.1:0")
 
@@ -122,16 +125,30 @@ func TestServer_MultiNodeFailover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Write to cluster
-	if err := client.Put(ctx, []byte("failover:key"), []byte("failover:val")); err != nil {
+	// Pin the original write to the first endpoint; the second has no
+	// replicated group and must not be presented as a replica of that data.
+	first, err := NewClient([]string{node1.Addr()}, DefaultClientOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err := first.Put(ctx, []byte("failover:key"), []byte("failover:val")); err != nil {
 		t.Fatalf("put failed: %v", err)
+	}
+	second, err := NewClient([]string{node2.Addr()}, DefaultClientOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := second.Get(ctx, []byte("failover:key")); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("independent endpoint unexpectedly returned replicated data: %v", err)
 	}
 
 	// Stop node 1
 	_ = node1.Stop()
 
-	// Client should transparently retry and reach node 2
-	// Write new key to surviving node
+	// Client address fallback can reach the surviving independent endpoint.
+	// This is not evidence of replication or preservation of the first key.
 	if err := client.Put(ctx, []byte("surviving:key"), []byte("surviving:val")); err != nil {
 		t.Fatalf("put after failover failed: %v", err)
 	}
@@ -142,5 +159,27 @@ func TestServer_MultiNodeFailover(t *testing.T) {
 	}
 	if string(got) != "surviving:val" {
 		t.Fatalf("expected surviving:val, got %s", got)
+	}
+}
+
+// A peer configuration must not silently create isolated local storage nodes.
+func TestServerRejectsUnsupportedRemotePeers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "should-not-be-created")
+	cfg := DefaultConfig(1, "127.0.0.1:0")
+	cfg.DataDir = dir
+	cfg.Peers[2] = "127.0.0.1:1"
+	node, err := NewNode(cfg)
+	if err == nil {
+		// The old constructor starts no server, but opens local storage.
+		if node != nil {
+			_ = node.Storage().Close()
+		}
+		t.Fatal("accepted remote peer configuration without a remote replication transport")
+	}
+	if node != nil || !strings.Contains(err.Error(), "peer") {
+		t.Fatalf("expected explicit peer error, got node=%v err=%v", node, err)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("unsupported peer configuration must fail before opening local data: %v", statErr)
 	}
 }
