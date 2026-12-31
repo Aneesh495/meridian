@@ -12,6 +12,8 @@ import (
 
 var (
 	ErrProposeTimeout = errors.New("meridian/raft: propose execution timed out")
+	ErrProposeSuperseded = errors.New("meridian/raft: proposal superseded before application")
+	ErrNodeStopped = errors.New("meridian/raft: node stopped")
 )
 
 // Node represents an active participant in a Raft consensus cluster.
@@ -30,7 +32,7 @@ type Node struct {
 	isPreVote        bool
 	electionDeadline time.Time
 	leaseExpires     time.Time
-	proposeWaiters   map[core.Index]chan struct{}
+	proposeWaiters   map[core.Index]chan error
 	snapshotData     []byte
 	snapshotIndex    core.Index
 	snapshotTerm     core.Term
@@ -71,7 +73,7 @@ func NewNode(cfg Config, fsm StateMachine, transport Transport) *Node {
 		transport:      transport,
 		progress:       make(map[core.NodeID]*Progress),
 		votes:          make(map[core.NodeID]bool),
-		proposeWaiters: make(map[core.Index]chan struct{}),
+		proposeWaiters: make(map[core.Index]chan error),
 		stopChan:       make(chan struct{}),
 	}
 	n.resetElectionDeadline()
@@ -90,6 +92,7 @@ func (r *Node) Stop() {
 	if !r.stopped {
 		r.stopped = true
 		close(r.stopChan)
+		r.finishPending(ErrNodeStopped)
 		if r.stableLock != nil {
 			_ = r.stableLock.Close()
 			r.stableLock = nil
@@ -184,56 +187,82 @@ func (r *Node) Step(from core.NodeID, msgType protocol.MsgType, payload []byte) 
 func (r *Node) Propose(op core.OpType, data []byte) (core.Index, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	if r.storageErr != nil { return 0, r.storageErr }
-	if r.stopped || r.role != core.RoleLeader {
-		return 0, core.ErrNotLeader
-	}
-
-	if r.log.LastIndex() == ^core.Index(0) { return 0, errors.New("raft: log index exhausted") }
-	index := r.log.LastIndex() + 1
-	entry := protocol.RaftLogEntry{
-		Term:  r.term,
-		Index: index,
-		Type:  op,
-		Data:  append([]byte(nil), data...),
-	}
-
-	r.log.Append(entry)
-	if !r.persistState() { return 0, r.storageErr }
-	waiter := make(chan struct{})
-	r.proposeWaiters[index] = waiter
-
-	r.checkCommitQuorum()
-	if r.storageErr != nil { return 0, r.storageErr }
-	r.broadcastAppendEntries()
-	return index, nil
+	index, _, err := r.proposeLocked(op, data, false)
+	return index, err
 }
 
-// ProposeWait proposes a command and blocks until it is committed and applied or timeout expires.
+// proposeLocked registers the optional result before attempting to commit.
+// The caller owns mu; this binds a waiter to this proposal, not a later
+// entry which happens to reuse its index.
+func (r *Node) proposeLocked(op core.OpType, data []byte, wait bool) (core.Index, chan error, error) {
+	if r.storageErr != nil { return 0, nil, r.storageErr }
+	if r.stopped || r.role != core.RoleLeader { return 0, nil, core.ErrNotLeader }
+	if r.log.LastIndex() == ^core.Index(0) { return 0, nil, errors.New("raft: log index exhausted") }
+	index := r.log.LastIndex() + 1
+	entry := protocol.RaftLogEntry{
+		Term: r.term, Index: index, Type: op,
+		Data: append([]byte(nil), data...),
+	}
+	r.log.Append(entry)
+	if !r.persistState() { return 0, nil, r.storageErr }
+
+	var waiter chan error
+	if wait {
+		waiter = make(chan error, 1)
+		r.proposeWaiters[index] = waiter
+	}
+	r.checkCommitQuorum()
+	if r.storageErr != nil { return 0, nil, r.storageErr }
+	r.broadcastAppendEntries()
+	return index, waiter, nil
+}
+
+// finishProposal delivers exactly one result under mu, without blocking the
+// replication loop even if the waiting client has already timed out.
+func (r *Node) finishProposal(index core.Index, err error) {
+	if ch, ok := r.proposeWaiters[index]; ok {
+		ch <- err
+		delete(r.proposeWaiters, index)
+	}
+}
+
+func (r *Node) finishPending(err error) {
+	for index := range r.proposeWaiters {
+		r.finishProposal(index, err)
+	}
+}
+
+// ProposeWait blocks until this command is committed and applied, fails, or
+// timeout expires. A timeout does not cancel a replicated log entry.
 func (r *Node) ProposeWait(op core.OpType, data []byte, timeout time.Duration) error {
-	index, err := r.Propose(op, data)
-	if err != nil {
-		return err
+	r.mu.Lock()
+	index, waiter, err := r.proposeLocked(op, data, true)
+	r.mu.Unlock()
+	if err != nil { return err }
+
+	// A synchronous single-node commit wins even with a zero timeout.
+	select {
+	case result := <-waiter:
+		return result
+	default:
 	}
-
-	r.mu.RLock()
-	waiter, exists := r.proposeWaiters[index]
-	stableErr := r.storageErr
-	r.mu.RUnlock()
-	if stableErr != nil { return stableErr }
-
-	if !exists {
-		return nil
-	}
-
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-
 	select {
-	case <-waiter:
-		return nil
+	case result := <-waiter:
+		return result
 	case <-timer.C:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		// Observe a completed result if application won the lock first.
+		select {
+		case result := <-waiter:
+			return result
+		default:
+		}
+		if r.proposeWaiters[index] == waiter {
+			delete(r.proposeWaiters, index)
+		}
 		return ErrProposeTimeout
 	}
 }
