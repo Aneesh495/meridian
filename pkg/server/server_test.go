@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,5 +182,62 @@ func TestServerRejectsUnsupportedRemotePeers(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
 		t.Fatalf("unsupported peer configuration must fail before opening local data: %v", statErr)
+	}
+}
+
+func TestNodeStopBeforeStartClosesStorage(t *testing.T) {
+	cfg := DefaultConfig(1, "127.0.0.1:0")
+	cfg.DataDir = t.TempDir()
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = n.Storage().Close()
+		_ = n.Stop()
+	})
+	if err := n.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := n.Storage().Get([]byte("fixture"), n.Clock().Now()); !errors.Is(err, core.ErrClosed) {
+		t.Errorf("unstarted node retained open storage: %v", err)
+	}
+	if err := n.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Start(); !errors.Is(err, core.ErrClosed) {
+		if err == nil {
+			_ = n.server.Stop()
+		}
+		t.Errorf("stopped node can restart: %v", err)
+	}
+}
+
+func TestNodeBindFailureCanBeClosed(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	cfg := DefaultConfig(1, occupied.Addr().String())
+	cfg.DataDir = t.TempDir()
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		n.swim.Stop()
+		n.multiraft.Stop()
+		_ = n.Storage().Close()
+		_ = n.Stop()
+	})
+	if err := n.Start(); err == nil {
+		t.Fatal("occupied address accepted")
+	}
+	if err := n.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := n.Storage().Get([]byte("fixture"), n.Clock().Now()); !errors.Is(err, core.ErrClosed) {
+		t.Errorf("failed startup retained open storage: %v", err)
 	}
 }
