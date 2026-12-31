@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -13,6 +14,7 @@ import (
 
 var (
 	ErrWriteConflict = errors.New("meridian/mvcc: write-write conflict with newer version")
+	ErrCorruptLock = errors.New("meridian/mvcc: corrupt lock intent")
 )
 
 // Lock represents an in-flight transaction lock intent.
@@ -24,6 +26,19 @@ type Lock struct {
 	TTL         uint64        `json:"ttl"`
 	Op          core.OpType   `json:"op"`
 	Value       []byte        `json:"value"`
+}
+
+// decodeLock rejects malformed and null records. A present but unreadable
+// intent must never be treated as an unlocked key.
+func decodeLock(data []byte) (*Lock, error) {
+	var lock *Lock
+	if err := json.Unmarshal(data, &lock); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptLock, err)
+	}
+	if lock == nil {
+		return nil, ErrCorruptLock
+	}
+	return lock, nil
 }
 
 // Engine coordinates multi-version read/write transactions backed by an Adaptive Radix Tree.
@@ -67,12 +82,13 @@ func (e *Engine) Get(userKey []byte, readTS hlc.Timestamp) ([]byte, hlc.Timestam
 	// Check if key is currently locked by a pending transaction
 	lockKey := EncodeLockKey(userKey)
 	if lockBytes, found := e.tree.Search(lockKey); found {
-		var lock Lock
-		if err := json.Unmarshal(lockBytes, &lock); err == nil {
-			// If lock was placed before or at readTS, read is blocked
-			if !readTS.Less(lock.StartTS) {
-				return nil, hlc.ZeroTimestamp, core.ErrKeyLocked
-			}
+		lock, err := decodeLock(lockBytes)
+		if err != nil {
+			return nil, hlc.ZeroTimestamp, err
+		}
+		// If lock was placed before or at readTS, read is blocked.
+		if !readTS.Less(lock.StartTS) {
+			return nil, hlc.ZeroTimestamp, core.ErrKeyLocked
 		}
 	}
 
@@ -110,14 +126,18 @@ func (e *Engine) PutLock(userKey []byte, lock *Lock) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if lock == nil {
+		return ErrCorruptLock
+	}
 	lockKey := EncodeLockKey(userKey)
-	// Check if already locked
+	// Check if already locked.
 	if existingBytes, found := e.tree.Search(lockKey); found {
-		var existing Lock
-		if err := json.Unmarshal(existingBytes, &existing); err == nil {
-			if existing.TxnID != lock.TxnID {
-				return core.ErrKeyLocked
-			}
+		existing, err := decodeLock(existingBytes)
+		if err != nil {
+			return err
+		}
+		if existing.TxnID != lock.TxnID {
+			return core.ErrKeyLocked
 		}
 	}
 
@@ -146,22 +166,24 @@ func (e *Engine) PutLock(userKey []byte, lock *Lock) error {
 	return nil
 }
 
-// GetLock retrieves active lock information on userKey.
+// GetLock retrieves a readable active intent. Use GetLockChecked when
+// absence and corruption must be distinguished, such as ownership checks.
 func (e *Engine) GetLock(userKey []byte) (*Lock, bool) {
+	lock, found, err := e.GetLockChecked(userKey)
+	return lock, found && err == nil
+}
+
+// GetLockChecked distinguishes absent, readable, and corrupt lock records.
+func (e *Engine) GetLockChecked(userKey []byte) (*Lock, bool, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	lockKey := EncodeLockKey(userKey)
-	data, found := e.tree.Search(lockKey)
+	data, found := e.tree.Search(EncodeLockKey(userKey))
 	if !found {
-		return nil, false
+		return nil, false, nil
 	}
-
-	var lock Lock
-	if err := json.Unmarshal(data, &lock); err != nil {
-		return nil, false
-	}
-	return &lock, true
+	lock, err := decodeLock(data)
+	return lock, true, err
 }
 
 // DeleteLock removes a lock intent from userKey.
@@ -185,8 +207,8 @@ func (e *Engine) CommitLock(userKey []byte, commitTS hlc.Timestamp) error {
 		return core.ErrNotFound
 	}
 
-	var lock Lock
-	if err := json.Unmarshal(lockBytes, &lock); err != nil {
+	lock, err := decodeLock(lockBytes)
+	if err != nil {
 		return err
 	}
 
