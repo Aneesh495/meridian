@@ -243,7 +243,10 @@ func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Time
 		return core.ErrClosed
 	}
 
-	lock, found := e.mvcc.GetLock(key)
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil {
+		return err
+	}
 	if !found {
 		return core.ErrNotFound
 	}
@@ -281,7 +284,10 @@ func (e *Engine) RollbackOwnedLock(key []byte, txnID core.TxnID) error {
 	if e.closed {
 		return core.ErrClosed
 	}
-	lock, found := e.mvcc.GetLock(key)
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil {
+		return err
+	}
 	if !found || lock.TxnID != txnID || txnID == "" {
 		return nil
 	}

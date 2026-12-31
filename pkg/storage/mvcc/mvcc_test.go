@@ -143,14 +143,17 @@ func TestMVCCMalformedIntentFailsClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.tree.Insert(EncodeLockKey(key), raw)
-			if value, _, err := e.Get(key, t2); err == nil || value != nil {
+			if value, _, err := e.Get(key, t2); !errors.Is(err, ErrCorruptLock) || value != nil {
 				t.Fatalf("malformed intent must not be treated as absent: %q, %v", value, err)
 			}
-			if err := e.PutLock(key, &Lock{TxnID: "new", StartTS: t2, Op: core.OpPut, Value: []byte("new")}); err == nil {
+			if err := e.PutLock(key, &Lock{TxnID: "new", StartTS: t2, Op: core.OpPut, Value: []byte("new")}); !errors.Is(err, ErrCorruptLock) {
 				t.Fatal("malformed intent was overwritten")
 			}
-			if err := e.CommitLock(key, t2); err == nil {
+			if err := e.CommitLock(key, t2); !errors.Is(err, ErrCorruptLock) {
 				t.Fatal("malformed intent was committed")
+			}
+			if lock, found, err := e.GetLockChecked(key); lock != nil || !found || !errors.Is(err, ErrCorruptLock) {
+				t.Fatalf("checked lookup lost corruption: %v %v %v", lock, found, err)
 			}
 			if got, found := e.tree.Search(EncodeLockKey(key)); !found || !bytes.Equal(got, raw) {
 				t.Fatalf("intent bytes were not preserved: %q", got)
