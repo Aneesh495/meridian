@@ -16,7 +16,7 @@ import (
 	"github.com/Aneesh495/meridian/pkg/workflow"
 )
 
-// MeridianNode is a fully integrated distributed state machine node.
+// MeridianNode is the local server composition of storage and state-machine components.
 type MeridianNode struct {
 	mu          sync.RWMutex
 	cfg         Config
@@ -42,8 +42,14 @@ func (l *localLookup) GetParticipant(key []byte) (*txn.Participant, error) {
 	return l.participant, nil
 }
 
-// NewNode instantiates a full MeridianNode from configuration.
+// NewNode instantiates a local MeridianNode from configuration.
 func NewNode(cfg Config) (*MeridianNode, error) {
+	// This server does not wire peer addresses into a remote Raft transport.
+	// Refuse a cluster configuration rather than open unrelated local stores.
+	if len(cfg.Peers) != 0 {
+		return nil, fmt.Errorf("meridian/node: remote peer configuration is unsupported in local server mode")
+	}
+
 	clock := hlc.NewClock(cfg.NodeID, 250*time.Millisecond)
 
 	storeOpts := storage.DefaultOptions
