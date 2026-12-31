@@ -1,7 +1,10 @@
 package bench_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -27,49 +30,100 @@ func BenchmarkRaft_LogAppend(b *testing.B) {
 	}
 }
 
-func BenchmarkRaft_Propose_Throughput(b *testing.B) {
+// setupMemoryCluster intentionally exercises the in-process transport. It
+// neither measures network round trips nor persists a durable image.
+func setupMemoryCluster(t testing.TB) (*raft.Node, map[core.NodeID]*raft.KeyValueFSM) {
+	t.Helper()
 	mesh := raft.NewMemoryTransport()
 	peers := []core.NodeID{1, 2, 3}
 	nodes := make(map[core.NodeID]*raft.Node)
-
+	fsms := make(map[core.NodeID]*raft.KeyValueFSM)
 	for _, id := range peers {
-		nodePeers := make([]core.NodeID, 0, len(peers)-1)
+		var nodePeers []core.NodeID
 		for _, p := range peers {
-			if p != id {
-				nodePeers = append(nodePeers, p)
-			}
+			if p != id { nodePeers = append(nodePeers, p) }
 		}
-
 		cfg := raft.DefaultConfig(id, nodePeers)
-		cfg.ElectionTimeout = 50 * time.Millisecond
-		cfg.HeartbeatInterval = 15 * time.Millisecond
-
+		cfg.ElectionTimeout = 500 * time.Millisecond
+		cfg.HeartbeatInterval = 20 * time.Millisecond
+		jitter := time.Duration(id-1) * 50 * time.Millisecond
+		cfg.ElectionJitter = func(time.Duration) time.Duration { return jitter }
 		fsm := raft.NewKeyValueFSM()
 		node := raft.NewNode(cfg, fsm, mesh)
-
-		nodes[id] = node
-		currNode := node
+		nodes[id], fsms[id] = node, fsm
 		mesh.Register(id, func(from core.NodeID, msgType protocol.MsgType, payload []byte) {
-			_ = currNode.Step(from, msgType, payload)
+			_ = node.Step(from, msgType, payload)
 		})
-		node.Start()
-		defer node.Stop()
+		t.Cleanup(node.Stop)
 	}
+	for _, node := range nodes { node.Start() }
 
-	// Trigger node 1 to start election and become leader
-	for i := 0; i < 50; i++ {
-		time.Sleep(10 * time.Millisecond)
-		if nodes[1].Role() == core.RoleLeader {
-			break
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, node := range nodes {
+			if node.Role() == core.RoleLeader { return node, fsms }
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	t.Fatal("no Raft leader elected")
+	return nil, nil
+}
 
-	leader := nodes[1]
-	payload := []byte("state-replicated-command")
+func commitMemoryCommand(t testing.TB, leader *raft.Node, i int) []byte {
+	t.Helper()
+	value := strconv.AppendInt(nil, int64(i), 10)
+	payload, err := json.Marshal(struct {
+		Key string `json:"k"`
+		Value []byte `json:"v"`
+	}{Key: "benchmark-key", Value: value})
+	if err != nil { t.Fatal(err) }
+	if err := leader.ProposeWait(core.OpPut, payload, 3*time.Second); err != nil {
+		t.Fatalf("command %d did not commit and apply: %v", i, err)
+	}
+	return value
+}
 
+func verifyMemoryReadback(t testing.TB, fsms map[core.NodeID]*raft.KeyValueFSM, want []byte) {
+	t.Helper()
+	deadline := time.Now().Add(3*time.Second)
+	for {
+		all := true
+		for _, fsm := range fsms {
+			got, ok := fsm.Get("benchmark-key")
+			if !ok || !bytes.Equal(got, want) { all = false; break }
+		}
+		if all { return }
+		if time.Now().After(deadline) {
+			for id, fsm := range fsms {
+				got, ok := fsm.Get("benchmark-key")
+				if !ok || !bytes.Equal(got, want) { t.Errorf("replica %d readback=%q, want %q", id, got, want) }
+			}
+			return
+		}
+		time.Sleep(5*time.Millisecond)
+	}
+}
+
+// BenchmarkRaft_Propose_Throughput measures sequential committed and applied
+// commands, including JSON encoding and in-memory message dispatch. Cluster
+// setup and final follower readback are outside the timed interval.
+func BenchmarkRaft_Propose_Throughput(b *testing.B) {
+	leader, fsms := setupMemoryCluster(b)
+	b.ReportAllocs()
+	var want []byte
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = leader.Propose(core.OpPut, payload)
+		want = commitMemoryCommand(b, leader, i)
+	}
+	b.StopTimer()
+	verifyMemoryReadback(b, fsms, want)
+}
+
+func TestRaftCommitBenchmarkWorkload(t *testing.T) {
+	leader, fsms := setupMemoryCluster(t)
+	for i := 0; i < 16; i++ {
+		want := commitMemoryCommand(t, leader, i)
+		verifyMemoryReadback(t, fsms, want)
 	}
 }
 
