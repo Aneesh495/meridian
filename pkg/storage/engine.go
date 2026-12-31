@@ -233,6 +233,61 @@ func (e *Engine) RollbackLock(key []byte) error {
 	return e.mvcc.RollbackLock(key)
 }
 
+// CommitOwnedLock persists a local committed version before resolving the owner's intent.
+// The storage mutex spans ownership validation, WAL append and MVCC publication.
+func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Timestamp) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return core.ErrClosed
+	}
+
+	lock, found := e.mvcc.GetLock(key)
+	if !found {
+		return core.ErrNotFound
+	}
+	if lock.TxnID != txnID || txnID == "" {
+		return core.ErrKeyLocked
+	}
+	if lock.Op != core.OpPut && lock.Op != core.OpDelete {
+		return fmt.Errorf("unsupported intent operation: %v", lock.Op)
+	}
+
+	// The existing OpPut/OpDelete WAL schema is also the replay schema.
+	payload, err := json.Marshal(struct {
+		Key   []byte        `json:"k"`
+		Value []byte        `json:"v"`
+		TS    hlc.Timestamp `json:"t"`
+	}{Key: key, Value: lock.Value, TS: commitTS})
+	if err != nil {
+		return err
+	}
+
+	index := e.lastIndex + 1
+	if err := e.walWriter.Append(wal.Record{Type: lock.Op, Term: e.lastTerm, Index: index, Payload: payload}); err != nil {
+		return err
+	}
+	e.lastIndex = index
+
+	return e.mvcc.CommitLock(key, commitTS)
+}
+
+// RollbackOwnedLock is idempotent for absent or unrelated intents.
+func (e *Engine) RollbackOwnedLock(key []byte, txnID core.TxnID) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return core.ErrClosed
+	}
+	lock, found := e.mvcc.GetLock(key)
+	if !found || lock.TxnID != txnID || txnID == "" {
+		return nil
+	}
+	return e.mvcc.RollbackLock(key)
+}
+
 // NewSnapshotIterator creates an iterator over keys with prefix visible at readTS.
 func (e *Engine) NewSnapshotIterator(prefix []byte, readTS hlc.Timestamp) *mvcc.SnapshotIterator {
 	e.mu.RLock()
