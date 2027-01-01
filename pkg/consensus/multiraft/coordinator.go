@@ -88,6 +88,9 @@ func (c *Coordinator) Propose(key []byte, op core.OpType, data []byte) (core.Sha
 	if err != nil {
 		return 0, 0, err
 	}
+	if isTransactionOperation(op) {
+		return shardID, 0, ErrTypedTransactionRouteRequired
+	}
 
 	c.mu.RLock()
 	group, ok := c.groups[shardID]
