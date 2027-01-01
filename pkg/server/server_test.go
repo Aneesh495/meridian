@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Aneesh495/meridian/pkg/core"
+	"github.com/Aneesh495/meridian/pkg/protocol"
 )
 
 func createTestNode(t *testing.T, id core.NodeID, addr string) *MeridianNode {
@@ -240,4 +241,37 @@ func TestNodeBindFailureCanBeClosed(t *testing.T) {
 	if _, _, err := n.Storage().Get([]byte("fixture"), n.Clock().Now()); !errors.Is(err, core.ErrClosed) {
 		t.Errorf("failed startup retained open storage: %v", err)
 	}
+}
+
+func TestCommitFrameReportsPartialDurableOutcome(t *testing.T) {
+    n := createTestNode(t, 1, "127.0.0.1:0")
+    key := []byte("wire-prepared")
+    missing := []byte("wire-missing")
+    start := n.Clock().Now()
+    req := &protocol.PrewriteRequest{
+        TxnID:"wire-transaction", PrimaryLock:key, LockTTL:5000, StartTS:start,
+        MinCommitTS:n.Clock().Now(), Mutations:[]protocol.Mutation{{Op:core.OpPut,Key:key,Value:[]byte("durable")}},
+    }
+    frame, err := n.handler.HandleFrame(1, protocol.NewFrame(7, protocol.MsgTxnPrewrite, protocol.EncodePrewriteRequest(req)))
+    if err != nil || frame == nil { t.Fatalf("prewrite frame: %v %v", frame, err) }
+    prepared, err := protocol.DecodePrewriteResponse(frame.Payload)
+    if err != nil || !prepared.Success { t.Fatalf("prewrite response: %v %v", prepared, err) }
+
+    commit := &protocol.CommitRequest{TxnID:req.TxnID,CommitTS:n.Clock().Now(),Keys:[][]byte{key,missing}}
+    frame, err = n.handler.HandleFrame(1, protocol.NewFrame(9, protocol.MsgTxnCommit, protocol.EncodeCommitRequest(commit)))
+    if err != nil || frame == nil { t.Fatalf("partial commit must produce a response: %v %v", frame, err) }
+    value, _, readErr := n.Storage().Get(key,n.Clock().Now())
+    if readErr != nil || string(value)!="durable" { t.Fatalf("actual first key was not committed: %q %v",value,readErr) }
+    if frame.Type!=protocol.MsgTxnCommitResp || frame.StreamID!=9 || frame.Flags&protocol.FlagResponse==0 || len(frame.Payload)==0 || frame.Payload[0]!=2 {
+        t.Errorf("partially committed request represented as definite rejection: %+v",frame)
+    }
+    // Exact retry of the committed key returns the original success; a
+    // request containing only the unknown key is a definitive rejection.
+    for _, c := range []struct{ keys [][]byte; status byte }{{[][]byte{key},1},{[][]byte{missing},0}} {
+        commit.Keys=c.keys
+        frame,err=n.handler.HandleFrame(1,protocol.NewFrame(10,protocol.MsgTxnCommit,protocol.EncodeCommitRequest(commit)))
+        if err!=nil || frame==nil || len(frame.Payload)==0 || frame.Payload[0]!=c.status {
+            t.Errorf("control status %d: %v %v",c.status,frame,err)
+        }
+    }
 }
