@@ -175,6 +175,16 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
     receipt.Primary,err=query()
     if err!=nil{return receipt,errors.Join(ErrDecisionUnresolved,err)}
     if initiate && receipt.Primary.State=="prepared" {
+        // A descriptor is not proof of prepare. Before initiating the
+        // primary decision, require each frozen secondary to be observed
+        // prepared for this owner at a quorum-backed read. A partition or
+        // absent/conflicting participant cannot authorize a primary commit.
+        for _,k:=range in.Secondaries{
+            if remaining()<=0{return receipt,errors.Join(ErrDecisionUnresolved,raft.ErrProposeTimeout)}
+            state,err:=c.QueryTxnDecision(k.Shard,k.Key,in.Owner,remaining())
+            if err!=nil{return receipt,errors.Join(ErrDecisionUnresolved,err)}
+            if state.State!="prepared" {return receipt,fmt.Errorf("%w: secondary %d/%x is %s",ErrDecisionUnresolved,k.Shard,k.Key,state.State)}
+        }
         data:=protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:in.Owner,CommitTS:in.CommitTS,Keys:[][]byte{in.Primary.Key}})
         if remaining()<=0{return receipt,errors.Join(ErrDecisionUnresolved,raft.ErrProposeTimeout)}
         accepted,proposalErr:=c.ProposeTxnWait(in.Primary.Shard,core.OpTxnCommit,data,remaining())

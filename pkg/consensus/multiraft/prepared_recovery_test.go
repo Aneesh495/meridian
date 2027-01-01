@@ -97,15 +97,29 @@ func TestDurableIntentRecoversAcrossTwoPreparedRaftGroups(t *testing.T){
     // Lose secondary quorum. The committed primary and healthy secondary
     // are authoritative, but the unavailable group remains unresolved.
     for _,id:=range []core.NodeID{2,3}{f.mesh[2].Register(id,func(core.NodeID,protocol.MsgType,[]byte){})}
-    receipt,err=c.CommitPrepared(path,500*time.Millisecond)
+    receipt,err=c.CommitPrepared(path,150*time.Millisecond)
+    if !errors.Is(err,ErrDecisionUnresolved)||receipt.Primary.State!="prepared"||len(receipt.Resolved)!=0{t.Fatal(receipt,err)}
+    if f.fsms[1][1].QueryTxnDecision([]byte("apple"),owner).State!="prepared"{t.Fatal("missing prepare quorum authorized a primary commit")}
+    restoreSecondary:=func(){
+        for _,id:=range []core.NodeID{2,3}{
+            replica:=f.coords[id]
+            f.mesh[2].Register(id,func(from core.NodeID,kind protocol.MsgType,data []byte){_=replica.Step(2,from,kind,data)})
+        }
+    }
+    restoreSecondary()
+    // Simulate controller loss immediately after the authoritative primary
+    // command, before secondary resolution. The durable journal predates it.
+    primary,err:=c.ProposeTxnWait(1,core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{
+        TxnID:owner,CommitTS:in.CommitTS,Keys:[][]byte{in.Primary.Key},
+    }),time.Second)
+    if err!=nil||!primary.Accepted{t.Fatal(primary,err)}
+    for _,id:=range []core.NodeID{2,3}{f.mesh[2].Register(id,func(core.NodeID,protocol.MsgType,[]byte){})}
+    receipt,err=c.RecoverPreparedCommit(path,500*time.Millisecond)
     if !errors.Is(err,ErrSecondaryUnresolved)||receipt.Primary.State!="committed"||
        !receipt.Primary.CommitTS.Equal(in.CommitTS)||len(receipt.Resolved)!=1||len(receipt.Pending)!=1||
        string(receipt.Pending[0].Key)!="orange"{t.Fatal(receipt,err)}
     if f.fsms[2][1].QueryTxnDecision([]byte("orange"),owner).State!="prepared"{t.Fatal("minority asserted terminal state")}
-    for _,id:=range []core.NodeID{2,3}{
-        replica:=f.coords[id]
-        f.mesh[2].Register(id,func(from core.NodeID,kind protocol.MsgType,data []byte){_=replica.Step(2,from,kind,data)})
-    }
+    restoreSecondary()
     // Reconstruct a controller with no original descriptor in memory.
     // The original replica schedulers remain active; this proves durable
     // controller-handle recovery, not an OS crash of every Raft member.
@@ -149,4 +163,21 @@ func TestPreparedJournalRejectsChangedCohortAndFollowsRollbackDecision(t *testin
         if f.fsms[k.Shard][1].QueryTxnDecision(k.Key,owner).State!="rolledback"{t.Fatal("rollback not reconciled",k)}
         if _,ok:=f.fsms[k.Shard][1].Get(string(k.Key));ok{t.Fatal("rollback became visible",k)}
     }
+}
+
+func TestCommitPreparedRequiresAllRecordedParticipantPrepares(t *testing.T){
+    f:=newTwoGroupFixture(t);owner:=core.TxnID("begin-owner")
+    c:=f.coords[1]
+    in:=intentExample(owner)
+    path:=filepath.Join(t.TempDir(),"intent.json")
+    if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+    one,err:=c.ProposeTxnWait(1,core.OpTxnPrepare,protocol.EncodePrewriteRequest(routedPrepare(owner,"apple","berry")),time.Second)
+    if err!=nil||!one.Accepted{t.Fatal(one,err)}
+    r,err:=c.CommitPrepared(path,time.Second)
+    if !errors.Is(err,ErrDecisionUnresolved)||r.Primary.State!="prepared"||len(r.Resolved)!=0{t.Fatal(r,err)}
+    if state:=f.fsms[1][1].QueryTxnDecision(in.Primary.Key,owner).State;state!="prepared"{t.Fatal(state)}
+    two,err:=c.ProposeTxnWait(2,core.OpTxnPrepare,protocol.EncodePrewriteRequest(routedPrepare(owner,"orange")),time.Second)
+    if err!=nil||!two.Accepted{t.Fatal(two,err)}
+    r,err=c.CommitPrepared(path,time.Second)
+    if err!=nil||r.Primary.State!="committed"||len(r.Resolved)!=2||len(r.Pending)!=0{t.Fatal(r,err)}
 }
