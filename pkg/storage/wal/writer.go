@@ -200,7 +200,8 @@ func (w *Writer) Sync() error {
 	if w.uncertain != nil {
 		return w.uncertain
 	}
-	return w.currSegment.Sync()
+	if err := w.currSegment.Sync(); err != nil { return w.markUncertain(err) }
+	return nil
 }
 
 // Close gracefully closes the active segment.

@@ -125,3 +125,19 @@ func TestDurablePreparedIntentsAndResolvedLocksSurviveRestart(t *testing.T) {
 		}
 	}
 }
+
+
+func TestStorageRejectsMalformedVersionedIntentRecord(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := wal.NewWriter(dir, 4096, wal.SyncEveryWrite)
+	if err != nil { t.Fatal(err) }
+	if err := writer.Append(wal.Record{Type: core.OpTxnPrepare, Index: 1, Payload: []byte(`{"version":99,"txn_id":"broken"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil { t.Fatal(err) }
+	engine, err := Open(Options{DataDir: dir, MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite})
+	if err == nil {
+		engine.Close()
+		t.Fatal("malformed versioned intent was silently discarded")
+	}
+}

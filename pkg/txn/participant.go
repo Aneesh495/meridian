@@ -51,10 +51,9 @@ func (p *Participant) HandlePrewrite(req *protocol.PrewriteRequest) (*protocol.P
 		}
 
 		if err := p.storage.PutLock(mut.Key, lock); err != nil {
-			return &protocol.PrewriteResponse{
-				Success: false,
-				Error:   err.Error(),
-			}, nil
+			response := &protocol.PrewriteResponse{Success: false, Error: err.Error()}
+			if errors.Is(err, core.ErrWriteOutcomeUnknown) { return response, err }
+			return response, nil
 		}
 	}
 

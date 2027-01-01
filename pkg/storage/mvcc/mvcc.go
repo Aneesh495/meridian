@@ -123,6 +123,12 @@ func (e *Engine) Get(userKey []byte, readTS hlc.Timestamp) ([]byte, hlc.Timestam
 
 // PutLock registers a write intent lock for userKey.
 func (e *Engine) PutLock(userKey []byte, lock *Lock) error {
+	return e.PutLockBeforePublish(userKey, lock, nil)
+}
+
+// PutLockBeforePublish runs the persistence callback after validation, but before
+// exposing the lock, under the same MVCC lock.
+func (e *Engine) PutLockBeforePublish(userKey []byte, lock *Lock, before func() error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -160,6 +166,9 @@ func (e *Engine) PutLock(userKey []byte, lock *Lock) error {
 	data, err := json.Marshal(lock)
 	if err != nil {
 		return err
+	}
+	if before != nil {
+		if err := before(); err != nil { return err }
 	}
 
 	e.tree.Insert(lockKey, data)

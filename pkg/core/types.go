@@ -91,6 +91,9 @@ const (
 	OpCompareAndSwap
 	OpScan
 	OpBatch
+	OpTxnPrepare
+	OpTxnCommit
+	OpTxnRollback
 )
 
 func (o OpType) String() string {
@@ -107,6 +110,12 @@ func (o OpType) String() string {
 		return "SCAN"
 	case OpBatch:
 		return "BATCH"
+	case OpTxnPrepare:
+		return "TXN_PREPARE"
+	case OpTxnCommit:
+		return "TXN_COMMIT"
+	case OpTxnRollback:
+		return "TXN_ROLLBACK"
 	default:
 		return fmt.Sprintf("OpType(%d)", o)
 	}
