@@ -17,7 +17,7 @@ var (
 )
 
 func isTransactionOperation(op core.OpType) bool {
-    return op == core.OpTxnPrepare || op == core.OpTxnCommit || op == core.OpTxnRollback
+    return op == core.OpTxnPrepare || op == core.OpTxnCommit || op == core.OpTxnRollback || op == core.OpTxnDecision
 }
 
 // transactionKeys checks canonical encoding before reading the routing cohort.
@@ -88,4 +88,16 @@ func (c *Coordinator) ProposeTxnWait(shard core.ShardID, op core.OpType, data []
     group, ok := c.GetGroup(shard)
     if !ok || group == nil { return raft.ReplicatedTxnResult{}, core.ErrPartitionUnreachable }
     return group.ProposeTxnWait(op, owned, timeout)
+}
+
+// QueryTxnDecision is a quorum-backed read of the exact local group's
+// deterministic decision. Absence/prepared are observations at the applied
+// log position, not durable abort decisions or cross-group atomicity.
+func (c *Coordinator) QueryTxnDecision(shard core.ShardID,key []byte,owner core.TxnID,timeout time.Duration)(raft.ReplicatedTxnDecision,error){
+    owned:=bytes.Clone(key)
+    if c.router==nil{return raft.ReplicatedTxnDecision{},core.ErrPartitionUnreachable}
+    if err:=c.router.validateTxnCohort(shard,[][]byte{owned});err!=nil{return raft.ReplicatedTxnDecision{},err}
+    group,ok:=c.GetGroup(shard)
+    if !ok||group==nil{return raft.ReplicatedTxnDecision{},core.ErrPartitionUnreachable}
+    return group.QueryTxnDecision(owned,owner,timeout)
 }

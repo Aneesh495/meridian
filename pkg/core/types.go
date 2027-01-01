@@ -94,6 +94,7 @@ const (
 	OpTxnPrepare
 	OpTxnCommit
 	OpTxnRollback
+	OpTxnDecision
 )
 
 func (o OpType) String() string {
@@ -116,6 +117,8 @@ func (o OpType) String() string {
 		return "TXN_COMMIT"
 	case OpTxnRollback:
 		return "TXN_ROLLBACK"
+	case OpTxnDecision:
+		return "TXN_DECISION"
 	default:
 		return fmt.Sprintf("OpType(%d)", o)
 	}
