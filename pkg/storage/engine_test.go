@@ -165,3 +165,136 @@ func TestStorageRejectsMismatchedWALTransitionKind(t *testing.T) {
 		t.Fatal("mismatched WAL transition kind was applied")
 	}
 }
+
+
+func TestTerminalTransactionDecisionIsIdempotentAfterReopen(t *testing.T) {
+	opts := Options{DataDir: t.TempDir(), MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096}
+	start := hlc.NewTimestamp(10, 0, 1)
+	commit := hlc.NewTimestamp(20, 0, 1)
+	later := hlc.NewTimestamp(30, 0, 1)
+	owner := core.TxnID("original")
+	e, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	for _, key := range []string{"committed", "aborted"} {
+		lock := &mvcc.Lock{TxnID: owner, Primary: []byte("committed"), StartTS: start, MinCommitTS: commit,
+			Op: core.OpPut, Value: []byte("initial")}
+		if err := e.PutLock([]byte(key), lock); err != nil { t.Fatal(err) }
+	}
+	if decision, err := e.QueryTxnDecision([]byte("committed"), owner); err != nil || decision.State != TxnDecisionPrepared {
+		t.Fatalf("prepared query: %+v %v", decision, err)
+	}
+	if decision, err := e.QueryTxnDecision([]byte("committed"), "foreign"); err != nil || decision.State != TxnDecisionAbsent {
+		t.Fatalf("foreign owner query: %+v %v", decision, err)
+	}
+	if err := e.CommitOwnedLock([]byte("committed"), owner, commit); err != nil { t.Fatal(err) }
+	if err := e.RollbackOwnedLock([]byte("aborted"), owner); err != nil { t.Fatal(err) }
+	if err := e.Close(); err != nil { t.Fatal(err) }
+	e, err = Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer e.Close()
+
+	if decision, err := e.QueryTxnDecision([]byte("committed"), owner); err != nil ||
+		decision.State != TxnDecisionCommitted || decision.CommitTS != commit {
+		t.Fatalf("durable committed query: %+v %v", decision, err)
+	}
+	if decision, err := e.QueryTxnDecision([]byte("aborted"), owner); err != nil || decision.State != TxnDecisionRolledBack {
+		t.Fatalf("durable rollback query: %+v %v", decision, err)
+	}
+	index := e.lastIndex
+	if err := e.CommitOwnedLock([]byte("committed"), owner, commit); err != nil {
+		t.Errorf("identical committed retry after restart: %v", err)
+	}
+	if err := e.CommitOwnedLock([]byte("committed"), owner, later); !errors.Is(err, core.ErrTxnConflict) {
+		t.Errorf("conflicting commit timestamp: %v", err)
+	}
+	if err := e.RollbackOwnedLock([]byte("committed"), owner); !errors.Is(err, core.ErrTxnConflict) {
+		t.Errorf("rollback claimed success for already committed transaction: %v", err)
+	}
+	if err := e.CommitOwnedLock([]byte("aborted"), owner, commit); !errors.Is(err, core.ErrTxnAborted) {
+		t.Errorf("aborted transaction commit retry: %v", err)
+	}
+	if err := e.RollbackOwnedLock([]byte("aborted"), owner); err != nil {
+		t.Errorf("identical rollback retry: %v", err)
+	}
+	if e.lastIndex != index {
+		t.Errorf("terminal retries appended records: %d -> %d", index, e.lastIndex)
+	}
+	for _, key := range []string{"committed", "aborted"} {
+		stale := &mvcc.Lock{TxnID: owner, Primary: []byte(key), StartTS: later, Op: core.OpPut, Value: []byte("resurrected")}
+		if err := e.PutLock([]byte(key), stale); err == nil {
+			t.Errorf("terminal transaction resurrected for %s", key)
+			// Clear only the unintended old behavior to continue independent controls.
+			_ = e.RollbackOwnedLock([]byte(key), owner)
+		}
+	}
+	foreign := &mvcc.Lock{TxnID: "new-owner", Primary: []byte("committed"), StartTS: later,
+		Op: core.OpPut, Value: []byte("new")}
+	if err := e.PutLock([]byte("committed"), foreign); err != nil { t.Fatal(err) }
+	index = e.lastIndex
+	if err := e.CommitOwnedLock([]byte("committed"), owner, commit); err != nil {
+		t.Errorf("old exact commit retry must not disturb newer owner: %v", err)
+	}
+	if e.lastIndex != index { t.Errorf("old retry appended after foreign prepare") }
+	active, found, err := e.mvcc.GetLockChecked([]byte("committed"))
+	if err != nil || !found || active.TxnID != foreign.TxnID {
+		t.Fatalf("foreign prepared intent changed: %+v %v", active, err)
+	}
+}
+
+
+func TestStorageRejectsTerminalOwnerResurrectionInWAL(t *testing.T) {
+	opts := Options{DataDir: t.TempDir(), MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096}
+	engine, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	key := []byte("resurrection")
+	lock := &mvcc.Lock{TxnID: "owner", Primary: key, StartTS: hlc.NewTimestamp(1, 0, 1), Op: core.OpPut}
+	if err := engine.PutLock(key, lock); err != nil { t.Fatal(err) }
+	if err := engine.RollbackOwnedLock(key, lock.TxnID); err != nil { t.Fatal(err) }
+	lock.StartTS = hlc.NewTimestamp(5, 0, 1)
+	payload, err := json.Marshal(txnRecord{Version: 1, Kind: core.OpTxnPrepare,
+		Key: key, TxnID: lock.TxnID, Lock: lock})
+	if err != nil { t.Fatal(err) }
+	if err := engine.walWriter.Append(wal.Record{Type: core.OpTxnPrepare, Index: engine.lastIndex+1, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Close(); err != nil { t.Fatal(err) }
+	reopened, err := Open(opts)
+	if err == nil {
+		reopened.Close()
+		t.Fatal("terminal owner resurrected from invalid WAL transition")
+	}
+}
+
+
+func TestStorageUnknownLocalResolutionDoesNotClaimTerminalDecision(t *testing.T) {
+	opts := Options{DataDir: t.TempDir(), MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096}
+	e, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer func() { _ = e.Close() }()
+	key := []byte("unknown")
+	owner := core.TxnID("owner")
+	start := hlc.NewTimestamp(1, 0, 1)
+	commit := hlc.NewTimestamp(2, 0, 1)
+	if err := e.PutLock(key, &mvcc.Lock{TxnID: owner, Primary: key, StartTS: start, Op: core.OpPut}); err != nil { t.Fatal(err) }
+	// Real write to a closed local WAL file fails before a new record.
+	// The writer conservatively reports an unknown outcome; only reopening
+	// the actual log establishes that this particular prepare is unresolved.
+	if err := e.walWriter.Close(); err != nil { t.Fatal(err) }
+	if err := e.CommitOwnedLock(key, owner, commit); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("closed WAL resolution did not preserve uncertainty: %v", err)
+	}
+	if decision, err := e.QueryTxnDecision(key, owner); err != nil || decision.State != TxnDecisionUnknown {
+		t.Fatalf("uncertain result falsely reported terminal: %+v %v", decision, err)
+	}
+	if err := e.RollbackOwnedLock(key, owner); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("uncertain resolution allowed rollback: %v", err)
+	}
+	_ = e.Close()
+	reopened, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer reopened.Close()
+	if decision, err := reopened.QueryTxnDecision(key, owner); err != nil || decision.State != TxnDecisionPrepared {
+		t.Fatalf("actual retained WAL prefix should resolve to prepared: %+v %v", decision, err)
+	}
+	if err := reopened.CommitOwnedLock(key, owner, commit); err != nil { t.Fatal(err) }
+}

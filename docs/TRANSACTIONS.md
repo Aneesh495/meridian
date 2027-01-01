@@ -138,3 +138,41 @@ When the coordinator has requested the primary commit and receives an ambiguous 
 ### Local prepared-intent WAL transitions
 
 The local storage engine writes a version-1 prepare record containing the key, transaction identifier, primary key, timestamps, operation and value after checking ownership and write conflicts, before publishing the MVCC lock. It synchronizes transaction transitions even when ordinary writes use periodic synchronization. Local commit and rollback are separate versioned records tied to a matching prepared owner; replay applies them in original WAL order, validates version and ownership, and rejects malformed transitions. Existing committed PUT/DELETE records remain readable. Unknown prepare-write outcomes conservatively retain the in-memory intent while the WAL writer refuses further uncertain appends until reopen. The restart regression checks a prepared put, delete and rollback, foreign-owner rejection, exact payload/identity/timestamps and no resurrected resolved locks. This is local-disk intent and resolution recovery, not a global transaction-decision query, replicated hard state, cross-partition atomic recovery, or an upgrade-compatible older binary reader for the new record types.
+
+
+### Local WAL decision lookup and idempotent resolution
+
+The storage engine reconstructs terminal outcomes while replaying versioned
+prepare/commit/rollback records. An in-memory index is keyed by the exact
+binary key and transaction identifier, not by the latest key version or the
+current lock owner. A query distinguishes absent, currently prepared,
+committed with its recorded timestamp, rolled back, and locally uncertain
+outcomes. The map is rebuilt from the existing WAL schema; no new on-disk
+format is introduced by the lookup.
+
+An identical commit retry returns the existing decision without a new WAL
+record. A different commit timestamp or an attempt to roll back a committed
+decision conflicts; a rolled-back transaction cannot commit. A new prepare
+cannot resurrect a terminal owner, even with a later start timestamp.
+Newer foreign intents and unrelated keys are not changed by an earlier
+owner's retry. Replaying a prepare after a terminal transition for the
+same exact identity is an invalid log, rejected instead of silently
+resurrecting the transaction.
+
+A possibly durable resolution that returns an error records a conservative
+unknown state in the current engine; no conflicting terminal transition is
+allowed until recovery establishes the actual log prefix. The local lookup
+does not attest remote replicas, acquire a distributed decision, or garbage
+collect historical decisions. Its retained memory grows with the number of
+distinct resolved key/owner pairs in the WAL. A future compaction scheme
+must preserve the original decision or a safe retry-retention contract.
+
+The storage tests exercise restarts, check commit/rollback retries and conflicting
+timestamps, verifies unchanged log index and newer foreign ownership, and
+reject a deliberately reintroduced terminal owner. A real closed-WAL write failure
+verifies conservative unknown status and restart reconciliation to the actual
+prepared prefix. The coordinator fixture
+uses a synthetic lost-result seam following a real primary disk commit,
+reopens the primary, reads its exact decision and explicitly resolves the
+other prepared participant using the recovered timestamp. It does not claim
+automatic coordinator failover or replicated two-phase commit recovery.

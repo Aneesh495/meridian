@@ -41,6 +41,7 @@ type Engine struct {
 	lastTerm  core.Term
 	lastIndex core.Index
 	closed    bool
+	decisions map[txnDecisionKey]TxnDecision
 }
 
 // Open initializes or recovers a storage engine from disk.
@@ -60,10 +61,11 @@ func Open(opts Options) (*Engine, error) {
 	}
 
 	mvccEngine := mvcc.NewEngine()
+	decisions := make(map[txnDecisionKey]TxnDecision)
 
 	// Replay each mutation and intent transition in the original log order.
 	for _, rec := range recResult.Records {
-		if err := replayStorageRecord(mvccEngine, rec); err != nil {
+		if err := replayStorageRecord(mvccEngine, decisions, rec); err != nil {
 			for _, seg := range recResult.Segments { _ = seg.Close() }
 			return nil, fmt.Errorf("storage replay index %d: %w", rec.Index, err)
 		}
@@ -92,7 +94,75 @@ func Open(opts Options) (*Engine, error) {
 		cache:     cache,
 		lastTerm:  recResult.LastTerm,
 		lastIndex: recResult.LastIndex,
+		decisions: decisions,
 	}, nil
+}
+
+// TxnDecisionState reports the local WAL-derived outcome for one key/owner.
+// It is not a cross-shard or consensus decision.
+type TxnDecisionState uint8
+
+const (
+	TxnDecisionAbsent TxnDecisionState = iota
+	TxnDecisionPrepared
+	TxnDecisionCommitted
+	TxnDecisionRolledBack
+	TxnDecisionUnknown
+)
+
+type TxnDecision struct {
+	State TxnDecisionState
+	CommitTS hlc.Timestamp
+}
+
+type txnDecisionKey struct {
+	key string
+	txnID core.TxnID
+}
+
+func decisionKey(key []byte, txnID core.TxnID) txnDecisionKey {
+	return txnDecisionKey{string(key), txnID}
+}
+
+// QueryTxnDecision distinguishes absence, matching live prepare, durable
+// terminal decisions, and a local write whose outcome needs restart recovery.
+func (e *Engine) QueryTxnDecision(key []byte, txnID core.TxnID) (TxnDecision, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed { return TxnDecision{}, core.ErrClosed }
+	if txnID == "" { return TxnDecision{}, core.ErrTxnNotActive }
+	if decision, found := e.decisions[decisionKey(key, txnID)]; found {
+		return decision, nil
+	}
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil { return TxnDecision{}, err }
+	if found && lock.TxnID == txnID {
+		return TxnDecision{State: TxnDecisionPrepared}, nil
+	}
+	return TxnDecision{State: TxnDecisionAbsent}, nil
+}
+
+func commitRetry(decision TxnDecision, commitTS hlc.Timestamp) error {
+	switch decision.State {
+	case TxnDecisionCommitted:
+		if decision.CommitTS == commitTS { return nil }
+		return core.ErrTxnConflict
+	case TxnDecisionRolledBack:
+		return core.ErrTxnAborted
+	default:
+		return core.ErrWriteOutcomeUnknown
+	}
+}
+
+func rollbackRetry(decision TxnDecision) error {
+	switch decision.State {
+	case TxnDecisionCommitted:
+		return core.ErrTxnConflict
+	case TxnDecisionRolledBack:
+		return nil
+	default:
+		return core.ErrWriteOutcomeUnknown
+	}
 }
 
 // txnRecord is a local, versioned WAL transition. Its operation is recorded
@@ -121,7 +191,7 @@ func decodeStoragePayload(payload []byte, dst any, required ...string) error {
 	return decoder.Decode(dst)
 }
 
-func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
+func replayStorageRecord(engine *mvcc.Engine, decisions map[txnDecisionKey]TxnDecision, rec wal.Record) error {
 	switch rec.Type {
 	case core.OpPut, core.OpDelete:
 		var item *struct {
@@ -141,6 +211,8 @@ func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
 		if item == nil || item.Version != 1 || item.Kind != rec.Type || item.TxnID == "" {
 			return fmt.Errorf("invalid versioned transaction WAL record")
 		}
+		key := decisionKey(item.Key, item.TxnID)
+		if _, terminal := decisions[key]; terminal { return fmt.Errorf("transaction WAL transition after terminal decision") }
 		if rec.Type == core.OpTxnPrepare {
 			if !validIntent(item.Lock) || item.Lock.TxnID != item.TxnID {
 				return fmt.Errorf("invalid prepared WAL intent")
@@ -151,8 +223,14 @@ func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
 		lock, found, err := engine.GetLockChecked(item.Key)
 		if err != nil { return err }
 		if !found || lock.TxnID != item.TxnID { return fmt.Errorf("resolution without matching prepared intent") }
-		if rec.Type == core.OpTxnCommit { return engine.CommitLock(item.Key, item.CommitTS) }
-		return engine.RollbackLock(item.Key)
+		if rec.Type == core.OpTxnCommit {
+			if err := engine.CommitLock(item.Key, item.CommitTS); err != nil { return err }
+			decisions[key] = TxnDecision{State: TxnDecisionCommitted, CommitTS: item.CommitTS}
+			return nil
+		}
+		if err := engine.RollbackLock(item.Key); err != nil { return err }
+		decisions[key] = TxnDecision{State: TxnDecisionRolledBack}
+		return nil
 	default:
 		return fmt.Errorf("unsupported storage WAL operation %v", rec.Type)
 	}
@@ -271,6 +349,14 @@ func (e *Engine) PutLock(key []byte, lock *mvcc.Lock) error {
 	defer e.mu.Unlock()
 	if e.closed { return core.ErrClosed }
 	if !validIntent(lock) { return fmt.Errorf("invalid prepared intent") }
+	identity := decisionKey(key, lock.TxnID)
+	if decision, found := e.decisions[identity]; found {
+		switch decision.State {
+		case TxnDecisionUnknown: return core.ErrWriteOutcomeUnknown
+		case TxnDecisionRolledBack: return core.ErrTxnAborted
+		default: return core.ErrTxnConflict
+		}
+	}
 	err := e.mvcc.PutLockBeforePublish(key, lock, func() error {
 		return e.appendTxnRecord(core.OpTxnPrepare, txnRecord{Key: key, TxnID: lock.TxnID, Lock: lock})
 	})
@@ -278,6 +364,7 @@ func (e *Engine) PutLock(key []byte, lock *mvcc.Lock) error {
 		// A possibly durable prepare must conservatively block conflicting
 		// access until recovery establishes the actual WAL prefix.
 		_ = e.mvcc.PutLock(key, lock)
+		e.decisions[identity] = TxnDecision{State: TxnDecisionUnknown}
 	}
 	return err
 }
@@ -308,6 +395,9 @@ func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Time
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed { return core.ErrClosed }
+	if decision, found := e.decisions[decisionKey(key, txnID)]; found {
+		return commitRetry(decision, commitTS)
+	}
 	lock, found, err := e.mvcc.GetLockChecked(key)
 	if err != nil { return err }
 	if !found { return core.ErrNotFound }
@@ -317,20 +407,31 @@ func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Time
 
 func (e *Engine) commitOwnedLocked(key []byte, lock *mvcc.Lock, commitTS hlc.Timestamp) error {
 	if !validIntent(lock) { return fmt.Errorf("invalid intent resolution") }
+	identity := decisionKey(key, lock.TxnID)
+	if decision, found := e.decisions[identity]; found { return commitRetry(decision, commitTS) }
 	if err := e.appendTxnRecord(core.OpTxnCommit, txnRecord{Key: key, TxnID: lock.TxnID, CommitTS: commitTS}); err != nil {
+		if errors.Is(err, core.ErrWriteOutcomeUnknown) {
+			e.decisions[identity] = TxnDecision{State: TxnDecisionUnknown}
+		}
 		return err
 	}
 	if err := e.mvcc.CommitLock(key, commitTS); err != nil {
+		e.decisions[identity] = TxnDecision{State: TxnDecisionUnknown}
 		return fmt.Errorf("%w: committed WAL record but MVCC resolution failed: %v", core.ErrWriteOutcomeUnknown, err)
 	}
+	e.decisions[identity] = TxnDecision{State: TxnDecisionCommitted, CommitTS: commitTS}
 	return nil
 }
 
-// RollbackOwnedLock is idempotent for absent or unrelated intents.
+// RollbackOwnedLock is idempotent for absent/unrelated intents and matching aborts.
+// A committed owner cannot be rolled back.
 func (e *Engine) RollbackOwnedLock(key []byte, txnID core.TxnID) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed { return core.ErrClosed }
+	if decision, found := e.decisions[decisionKey(key, txnID)]; found {
+		return rollbackRetry(decision)
+	}
 	lock, found, err := e.mvcc.GetLockChecked(key)
 	if err != nil { return err }
 	if !found || lock.TxnID != txnID || txnID == "" { return nil }
@@ -339,12 +440,19 @@ func (e *Engine) RollbackOwnedLock(key []byte, txnID core.TxnID) error {
 
 func (e *Engine) rollbackOwnedLocked(key []byte, lock *mvcc.Lock) error {
 	if !validIntent(lock) { return fmt.Errorf("invalid rollback intent") }
+	identity := decisionKey(key, lock.TxnID)
+	if decision, found := e.decisions[identity]; found { return rollbackRetry(decision) }
 	if err := e.appendTxnRecord(core.OpTxnRollback, txnRecord{Key: key, TxnID: lock.TxnID}); err != nil {
+		if errors.Is(err, core.ErrWriteOutcomeUnknown) {
+			e.decisions[identity] = TxnDecision{State: TxnDecisionUnknown}
+		}
 		return err
 	}
 	if err := e.mvcc.RollbackLock(key); err != nil {
+		e.decisions[identity] = TxnDecision{State: TxnDecisionUnknown}
 		return fmt.Errorf("%w: rollback record persisted but MVCC resolution failed: %v", core.ErrWriteOutcomeUnknown, err)
 	}
+	e.decisions[identity] = TxnDecision{State: TxnDecisionRolledBack}
 	return nil
 }
 

@@ -328,4 +328,21 @@ func TestUncertainPrimaryDecisionRetainsOtherPreparedIntents(t *testing.T) {
 	if value, _, err := reopened.Get([]byte("a"), clock.Now()); err != nil || string(value) != "primary" {
 		t.Errorf("actual durable primary decision missing after reopen: %q %v", value, err)
 	}
+	// Recover the already committed primary with its original owner/timestamp.
+	// This is an explicit local reconciliation, not automatic distributed recovery.
+	decision, err := reopened.QueryTxnDecision([]byte("a"), tx.TxnID())
+	if err != nil || decision.State != storage.TxnDecisionCommitted || decision.CommitTS != tx.commitTS {
+		t.Fatalf("recovered primary identity is not authoritative: %+v %v", decision, err)
+	}
+	if err := reopened.CommitOwnedLock([]byte("a"), tx.TxnID(), tx.commitTS); err != nil {
+		t.Errorf("original primary commit could not be reconciled: %v", err)
+	}
+	// A caller with the recovered primary decision can resolve this other
+	// prepared participant explicitly. The coordinator does not yet do so itself.
+	if err := e2.CommitOwnedLock([]byte("b"), tx.TxnID(), decision.CommitTS); err != nil {
+		t.Fatalf("explicit secondary reconciliation failed: %v", err)
+	}
+	if value, ts, err := e2.Get([]byte("b"), clock.Now()); err != nil || string(value) != "secondary" || ts != decision.CommitTS {
+		t.Fatalf("reconciled secondary mismatch: %q %v %v", value, ts, err)
+	}
 }
