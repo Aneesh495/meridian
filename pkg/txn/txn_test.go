@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -223,5 +224,63 @@ func TestPrewriteFailurePreservesRollbackFailure(t *testing.T) {
 	}
 	if err := tx.Rollback(); err == nil {
 		t.Error("repeat cleanup falsely reported success")
+	}
+}
+
+
+type exactParticipantLookup map[string]*Participant
+
+func (m exactParticipantLookup) GetParticipant(key []byte) (*Participant, error) {
+	return m[string(key)], nil
+}
+
+func TestCommitReportsFailedSecondaryAndContinuesHealthyParticipants(t *testing.T) {
+	primary, e1, _ := ownershipFixture(t)
+	healthy, e3, _ := ownershipFixture(t)
+	primary.shardID = 1
+	healthy.shardID = 3
+
+	dir := t.TempDir()
+	e2, err := storage.Open(storage.Options{
+		DataDir: dir, MaxSegmentSize: 64, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	failing := NewParticipant(2, e2, NewLockTable(), NewWoundWaitEngine())
+	// Prewrite is an in-memory intent. The secondary commit must roll its
+	// tiny WAL segment. A directory at the next segment path causes a real
+	// O_EXCL create error, independently of process permissions.
+	if err := os.Mkdir(filepath.Join(dir, "0000000000000002.wal"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	coord := NewCoordinator(clock, exactParticipantLookup{"a": primary, "b": failing, "c": healthy}, NewWoundWaitEngine())
+	tx := coord.Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("primary"))
+	tx.Put([]byte("b"), bytes.Repeat([]byte("b"), 128))
+	tx.Put([]byte("c"), []byte("healthy"))
+	err = tx.Commit()
+	if !errors.Is(err, ErrCommitIncomplete) || !strings.Contains(err.Error(), "shard 2") {
+		t.Errorf("primary committed but secondary failure was hidden: %v", err)
+	}
+	if tx.status != core.TxnCommitted {
+		t.Errorf("primary decision must remain committed, got %v", tx.status)
+	}
+	if err := tx.Commit(); !errors.Is(err, ErrCommitIncomplete) {
+		t.Errorf("repeat commit hid the original incomplete result: %v", err)
+	}
+	if err := tx.Rollback(); !errors.Is(err, ErrCommitIncomplete) {
+		t.Errorf("rollback did not report the irrevocable primary decision: %v", err)
+	}
+	if value, _, err := e1.Get([]byte("a"), clock.Now()); err != nil || string(value) != "primary" {
+		t.Errorf("primary state missing: %q %v", value, err)
+	}
+	if _, _, err := e2.Get([]byte("b"), clock.Now()); !errors.Is(err, core.ErrKeyLocked) {
+		t.Errorf("failed secondary intent must remain for recovery: %v", err)
+	}
+	if value, _, err := e3.Get([]byte("c"), clock.Now()); err != nil || string(value) != "healthy" {
+		t.Errorf("later healthy participant was not committed: %q %v", value, err)
 	}
 }

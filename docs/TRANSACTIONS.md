@@ -1,6 +1,6 @@
 # Meridian Distributed Transactions: 2PC and Wound-Wait Deadlock Prevention
 
-Meridian provides atomic, linearizable multi-shard transactions across distributed state machines. It integrates a distributed Two-Phase Commit (2PC) coordinator with the Wound-Wait deadlock prevention algorithm and Hybrid Logical Clock timestamps.
+Meridian implements a local multi-participant 2PC coordinator with Hybrid Logical Clock timestamps and wound-wait components. The diagram describes the successful protocol path. A durable distributed decision log, remote RPC delivery, and lock resolution after an ambiguous outcome are not established by this implementation.
 
 ```mermaid
 sequenceDiagram
@@ -79,8 +79,8 @@ The coordinator manages transaction lifecycles using the following state machine
 ### Phase 1: Prepare
 
 1. **Intent Staging**: The coordinator identifies all participant shards involved in the transaction's read and write sets.
-2. **Designation of Primary Key**: The first key written is designated as the transaction's primary lock. All secondary locks store a reference pointing to the primary key.
-3. **Prepare Broadcast**: The coordinator sends `Prepare` RPCs in parallel to all participant shards.
+2. **Designation of Primary Key**: The lexicographically first buffered write key is designated as the transaction's primary lock. All secondary locks store a reference pointing to the primary key.
+3. **Prepare Broadcast**: The coordinator calls participant prewrite handlers sequentially, with the primary participant first.
 4. **Lock Acquisition & Validation**: Each participant verifies:
    * No newer committed version exists at a timestamp greater than $StartTS$ (write-write conflict check).
    * The lock is acquired successfully via Wound-Wait.
@@ -91,7 +91,7 @@ The coordinator manages transaction lifecycles using the following state machine
 1. **Quorum Agreement**: If all participants return `Prepared`, the coordinator commits the transaction:
    * The coordinator writes a commit record to the primary shard with $CommitTS = \max(StartTS, HLC.Now())$.
    * Once the primary shard commits, the transaction is logically committed.
-2. **Secondary Intent Resolution**: The coordinator asynchronously dispatches `CommitIntent` RPCs to all secondary participants. Each secondary promotes the staged intent to a visible committed version and releases its lock.
+2. **Secondary Intent Resolution**: The local coordinator calls secondary commit handlers sequentially. It continues through subsequent participants even after a failure and returns an incomplete-commit receipt if any resolution fails.
 3. **Rollback on Failure**: If any participant rejects the prepare phase (e.g. Due to conflict or timeout), the coordinator issues `Rollback` RPCs to all participants, removing all staged intents and releasing locks.
 
 ---
@@ -102,10 +102,7 @@ Meridian implements Snapshot Isolation (SI):
 
 * **Read Timestamp**: Transactions read from a consistent snapshot taken at their $StartTS$.
 * **Lock-Free Reads**: Reading transactions do not acquire shared read locks. They traverse the MVCC index to locate the newest version where $VersionTS \le ReadTS$.
-* **Write Intent Encounters**: If a reader encounters an uncommitted write intent from another transaction, it inspects the status of the primary lock:
-  * If the primary lock has committed, the reader treats the intent as committed at its commit timestamp.
-  * If the primary lock is aborted or missing, the reader ignores the intent.
-  * If the transaction is still in-flight, the reader waits or evaluates Wound-Wait rules.
+* **Write Intent Encounters**: An unresolved conflicting intent is currently surfaced by the local storage read as a lock error. Inspecting the primary decision, resolving secondary intents, and waiting safely across remote participants are separate recovery capabilities.
 
 ### Incomplete local rollback receipts
 
@@ -125,3 +122,9 @@ checks that a secondary prewrite failure preserves both errors. This is a
 local 2PC cleanup receipt, not a durable distributed abort decision or proof
 of recovery after an ambiguous primary commit. Durable decision logging and
 secondary resolution after commit are separate concerns.
+
+### Incomplete local commit receipts
+
+The primary-commit acknowledgment is the decision boundary for this coordinator. Once it succeeds, the handle remains committed even when a secondary handler fails. A successful `Commit()` return means every attempted secondary handler reported success. A returned `ErrCommitIncomplete` instead means the primary decision succeeded but at least one secondary resolution failed. The joined error names the failing participant, subsequent healthy participants are still attempted, and the handle retains that incomplete receipt on repeated commit or rollback calls. Do not treat this result as an abort or retry the logical transaction with a new identity.
+
+The integration test makes a real secondary WAL segment rollover fail after prewrite, verifies the primary and a later healthy secondary are visible, and verifies the failed secondary remains locked. This does not implement durable recovery decisions or certifiably resolve an ambiguous primary acknowledgment. The receipt is in-memory and a restart requires an explicit recovery protocol.
