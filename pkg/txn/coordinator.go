@@ -280,13 +280,13 @@ func (tx *Transaction) Commit() error {
 	}
 
 	commitResp, err := primaryPart.HandleCommit(commitReq)
-	if err != nil || commitResp == nil || !commitResp.Success {
+	if err != nil || commitResp == nil || !commitResp.Success || commitResp.OutcomeUnknown {
 		detail := ""
 		if commitResp != nil {
 			detail = commitResp.Error
 		}
 		failure := phaseFailure("primary commit", err, commitResp != nil, detail)
-		if err != nil || commitResp == nil {
+		if err != nil || commitResp == nil || commitResp.OutcomeUnknown {
 			// An error or absent response after requesting the primary decision
 			// is not proof that the primary aborted. Preserve prepared intents
 			// and the original timestamp for a future recovery protocol.

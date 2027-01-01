@@ -87,3 +87,21 @@ func TestPrewriteRequestCodec(t *testing.T) {
 		t.Fatalf("mutation value mismatch")
 	}
 }
+
+func TestCommitResponsePreservesUncertaintyAndRejectsMalformedStatus(t *testing.T) {
+    // Status 0/1 retain the previous framing. Status 2 carries an explicit
+    // uncertain outcome, not a definite rejection.
+    for _, status := range []byte{0,1,2} {
+        wire := []byte{status, 0}
+        decoded, err := DecodeCommitResponse(wire)
+        if err != nil { t.Errorf("status %d: %v", status, err); continue }
+        if decoded.Success != (status == 1) || !bytes.Equal(EncodeCommitResponse(decoded), wire) {
+            t.Errorf("status %d lost on round trip: %+v", status, decoded)
+        }
+    }
+    for _, malformed := range [][]byte{{3,0},{255,0},{1,0,99},{2}} {
+        if _, err := DecodeCommitResponse(malformed); err == nil {
+            t.Errorf("accepted malformed commit response: %v", malformed)
+        }
+    }
+}

@@ -112,3 +112,20 @@ A single persistent TCP connection multiplexes thousands of concurrent asynchron
 * **Independent Streams**: Requests carry a unique `StreamID`. Responses can return out of order without head-of-line blocking across distinct streams.
 * **Stream Reuse**: After a response frame is delivered, the `StreamID` is recycled into the connection's free stream pool.
 * **Heartbeat Frames**: When no data packets are transmitted for a configured interval, nodes send lightweight heartbeat frames (`Flags: 0x02`) to verify link liveness and update SWIM failure suspicion timers.
+
+## Commit outcome payload
+
+The implemented `MsgTxnCommitResp` opcode is `0x0204` (see
+`pkg/protocol/message.go`). Its payload is a single status byte followed by
+a length-prefixed error string: 0 is a definitive rejection, 1 is success,
+and 2 means the outcome is uncertain or the request partially committed.
+Decoders reject unknown status bytes and trailing payload. Status 0 and 1
+retain their existing byte encoding; status 2 requires a decoder that
+understands the new discriminator. An older decoder interpreted every
+non-1 value as false and must not be used to recover such outcomes.
+
+A lost durable-write result or a multi-key request where an earlier key
+committed before a later failure must be reconciled against the authoritative
+stored transaction decision. It is not permission to roll back a committed
+key. This describes the local frame handler; remote-peer transaction
+replication and negotiation are not enabled by this change.
