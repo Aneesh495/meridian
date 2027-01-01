@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Deploy verified native engine
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         id: deployment
   production-browser:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
