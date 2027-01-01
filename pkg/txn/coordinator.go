@@ -10,6 +10,7 @@ import (
 	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/hlc"
 	"github.com/Aneesh495/meridian/pkg/protocol"
+	"github.com/Aneesh495/meridian/pkg/storage"
 )
 
 var (
@@ -98,6 +99,8 @@ type Transaction struct {
 	status    core.TxnStatus
 	abortErr  error
 	commitErr error
+	// Frozen when the primary decision is requested; recovery never uses a later mutation map.
+	decisionKeys []string
 }
 
 // TxnID returns the unique transaction identifier.
@@ -266,6 +269,8 @@ func (tx *Transaction) Commit() error {
 	}
 
 	// Phase 2: Commit
+	// Freeze the exact prepared cohort before requesting the primary decision.
+	tx.decisionKeys = tx.orderedWriteKeys()
 	// Commit primary key first
 	tx.commitTS = tx.coord.clock.Now()
 	commitReq := &protocol.CommitRequest{
@@ -327,6 +332,102 @@ func (tx *Transaction) Commit() error {
 		}
 	}
 
+	if secondaryErr != nil {
+		tx.commitErr = errors.Join(ErrCommitIncomplete, secondaryErr)
+	}
+	return tx.commitErr
+}
+
+
+// ResolveCommit retries only the reconciliation of an existing primary decision.
+// It never chooses a new commit timestamp or starts a new transaction. The
+// caller must retain this transaction handle; coordinator restart recovery of
+// a lost handle and replicated routing remain separate protocols.
+func (tx *Transaction) ResolveCommit() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	if tx.status == core.TxnCommitted && tx.commitErr == nil {
+		return nil
+	}
+	if len(tx.decisionKeys) == 0 {
+		return core.ErrTxnNotActive
+	}
+	primary := []byte(tx.decisionKeys[0])
+	if tx.status == core.TxnPrewritten && errors.Is(tx.commitErr, core.ErrWriteOutcomeUnknown) {
+		part, err := tx.coord.resolveParticipant(primary)
+		if err != nil {
+			tx.commitErr = errors.Join(core.ErrWriteOutcomeUnknown, err)
+			return tx.commitErr
+		}
+		decision, err := part.storage.QueryTxnDecision(primary, tx.txnID)
+		if err != nil {
+			tx.commitErr = errors.Join(core.ErrWriteOutcomeUnknown, err)
+			return tx.commitErr
+		}
+		switch decision.State {
+		case storage.TxnDecisionCommitted:
+			if decision.CommitTS != tx.commitTS {
+				tx.commitErr = errors.Join(core.ErrWriteOutcomeUnknown, core.ErrTxnConflict)
+				return tx.commitErr
+			}
+			tx.status = core.TxnCommitted
+			tx.commitErr = ErrCommitIncomplete
+		case storage.TxnDecisionRolledBack:
+			tx.status = core.TxnAborted
+			tx.commitErr = ErrTxnRolledBack
+		default:
+			// A missing, prepared, or uncertain primary is not an abort.
+			return tx.commitErr
+		}
+	}
+	if tx.status == core.TxnAborted && errors.Is(tx.commitErr, ErrTxnRolledBack) {
+		// A durable primary rollback is the authority for secondary cleanup.
+		var cleanup error
+		for _, key := range tx.decisionKeys[1:] {
+			part, err := tx.coord.resolveParticipant([]byte(key))
+			if err == nil {
+				var response *protocol.RollbackResponse
+				response, err = part.HandleRollback(&protocol.RollbackRequest{
+					TxnID: tx.txnID, Keys: [][]byte{[]byte(key)},
+				})
+				if err == nil && (response == nil || !response.Success) {
+					detail := ""
+					if response != nil { detail = response.Error }
+					err = phaseFailure("secondary rollback", nil, response != nil, detail)
+				}
+			}
+			if err != nil { cleanup = errors.Join(cleanup, fmt.Errorf("secondary %q: %w", key, err)) }
+		}
+		tx.commitErr = ErrTxnRolledBack
+		if cleanup != nil { tx.commitErr = errors.Join(tx.commitErr, ErrRollbackIncomplete, cleanup) }
+		tx.abortErr = tx.commitErr
+		return tx.commitErr
+	}
+	if tx.status != core.TxnCommitted || !errors.Is(tx.commitErr, ErrCommitIncomplete) {
+		return core.ErrTxnNotActive
+	}
+
+	// Resolve individually rather than reusing an earlier routing snapshot.
+	// A missing route/failing key cannot prevent healthy later keys from
+	// reaching the same already-authoritative timestamp.
+	var secondaryErr error
+	for _, key := range tx.decisionKeys[1:] {
+		part, err := tx.coord.resolveParticipant([]byte(key))
+		if err == nil {
+			var response *protocol.CommitResponse
+			response, err = part.HandleCommit(&protocol.CommitRequest{
+				TxnID: tx.txnID, CommitTS: tx.commitTS, Keys: [][]byte{[]byte(key)},
+			})
+			if err == nil && (response == nil || !response.Success) {
+				detail := ""
+				if response != nil { detail = response.Error }
+				err = phaseFailure("secondary commit", nil, response != nil, detail)
+			}
+		}
+		if err != nil { secondaryErr = errors.Join(secondaryErr, fmt.Errorf("secondary %q: %w", key, err)) }
+	}
+	tx.commitErr = nil
 	if secondaryErr != nil {
 		tx.commitErr = errors.Join(ErrCommitIncomplete, secondaryErr)
 	}

@@ -176,3 +176,8 @@ uses a synthetic lost-result seam following a real primary disk commit,
 reopens the primary, reads its exact decision and explicitly resolves the
 other prepared participant using the recovered timestamp. It does not claim
 automatic coordinator failover or replicated two-phase commit recovery.
+
+
+### Explicit coordinator reconciliation
+
+A retained transaction handle exposes `ResolveCommit` after an ambiguous primary response or an incomplete secondary commit. Before the primary request, the coordinator freezes the ordered, prepared key cohort. For an ambiguous outcome it resolves the primary route again and queries the exact transaction/key decision. A committed decision must carry the original timestamp; absence, an unresolved prepare, a conflicting timestamp, or an unavailable route is not proof of a terminal decision. A durable primary rollback permits cleanup of the original secondary cohort. Once commit is authoritative, repair visits each original secondary independently, resolves current routing, and retries its exact owner and commit timestamp. A failed route or secondary leaves an explicit incomplete result while later keys can complete. An identical terminal storage retry does not append another decision. The API is idempotent with a retained handle and local authoritative storage, not automatic reconstruct-from-lost-coordinator recovery or a replicated consensus/hard-state protocol.

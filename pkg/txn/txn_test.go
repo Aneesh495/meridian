@@ -426,3 +426,36 @@ func TestResolveCommitDoesNotGuessFromPreparedPrimary(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveCommitCanCleanOnlyAfterDurablePrimaryRollback(t *testing.T) {
+	primary, e1, _ := ownershipFixture(t)
+	secondary, e2, _ := ownershipFixture(t)
+	primary.commitStorage = func([]byte, core.TxnID, hlc.Timestamp) error {
+		return core.ErrWriteOutcomeUnknown
+	}
+	routes := exactParticipantLookup{"a": primary, "b": secondary}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	tx := NewCoordinator(clock, routes, NewWoundWaitEngine()).Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("one"))
+	tx.Put([]byte("b"), []byte("two"))
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) { t.Fatal(err) }
+	resolve, ok := any(tx).(interface{ ResolveCommit() error })
+	if !ok { t.Fatal("coordinator cannot reconcile the primary rollback") }
+	if err := e1.RollbackOwnedLock([]byte("a"), tx.TxnID()); err != nil { t.Fatal(err) }
+	delete(routes, "b")
+	err := resolve.ResolveCommit()
+	if !errors.Is(err, ErrTxnRolledBack) || !errors.Is(err, ErrRollbackIncomplete) {
+		t.Fatalf("durable rollback with missing secondary: %v", err)
+	}
+	routes["b"] = secondary
+	if err := resolve.ResolveCommit(); !errors.Is(err, ErrTxnRolledBack) || errors.Is(err, ErrRollbackIncomplete) {
+		t.Fatalf("rollback reconciliation: %v", err)
+	}
+	if _, _, err := e2.Get([]byte("b"), clock.Now()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("secondary not durably rolled back: %v", err)
+	}
+	if decision, err := e2.QueryTxnDecision([]byte("b"), tx.TxnID()); err != nil ||
+			decision.State != storage.TxnDecisionRolledBack {
+		t.Fatalf("secondary rollback decision: %+v %v", decision, err)
+	}
+}
