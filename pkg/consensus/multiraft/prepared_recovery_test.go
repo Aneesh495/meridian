@@ -181,3 +181,33 @@ func TestCommitPreparedRequiresAllRecordedParticipantPrepares(t *testing.T){
     r,err=c.CommitPrepared(path,time.Second)
     if err!=nil||r.Primary.State!="committed"||len(r.Resolved)!=2||len(r.Pending)!=0{t.Fatal(r,err)}
 }
+
+
+func TestPreparedCohortPreflightRejectsDifferentLockIdentityAndTimestamp(t *testing.T){
+    scenarios:=[]struct{name string; modify func(*protocol.PrewriteRequest)}{
+        {"wrong-primary",func(r *protocol.PrewriteRequest){r.PrimaryLock=[]byte("foreign-primary")}},
+        {"different-start",func(r *protocol.PrewriteRequest){r.StartTS=hlc.NewTimestamp(150,0,1);r.MinCommitTS=r.StartTS}},
+        {"future-minimum",func(r *protocol.PrewriteRequest){r.MinCommitTS=hlc.NewTimestamp(250,0,1)}},
+    }
+    for _,scenario:=range scenarios{t.Run(scenario.name,func(t *testing.T){
+        f:=newTwoGroupFixture(t)
+        c:=f.coords[1];owner:=core.TxnID("invalid-cohort-"+scenario.name)
+        first:=routedPrepare(owner,"apple","berry")
+        second:=routedPrepare(owner,"orange")
+        scenario.modify(second)
+        for _,r:=range []struct{shard core.ShardID; req *protocol.PrewriteRequest}{{1,first},{2,second}}{
+            result,err:=c.ProposeTxnWait(r.shard,core.OpTxnPrepare,protocol.EncodePrewriteRequest(r.req),time.Second)
+            if err!=nil||!result.Accepted{t.Fatal(result,err)}
+        }
+        in:=intentExample(owner);path:=filepath.Join(t.TempDir(),"intent.json")
+        if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+        receipt,err:=c.CommitPrepared(path,time.Second)
+        if !errors.Is(err,ErrDecisionUnresolved)||receipt.Primary.State!="prepared"||len(receipt.Resolved)!=0{
+            t.Fatalf("invalid prepared participant authorized primary decision: %+v, %v",receipt,err)
+        }
+        for _,k:=range []PreparedKey{{1,[]byte("apple")},{1,[]byte("berry")},{2,[]byte("orange")}}{
+            if state:=f.fsms[k.Shard][1].QueryTxnDecision(k.Key,owner).State;state!="prepared"{t.Fatal(k,state)}
+            if _,ok:=f.fsms[k.Shard][1].Get(string(k.Key));ok{t.Fatal("invalid cohort visible",k)}
+        }
+    })}
+}
