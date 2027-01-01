@@ -122,7 +122,7 @@ func (r *Node) handleAppendEntries(args *protocol.AppendEntriesArgs) *protocol.A
 			existingTerm, _ := r.log.Term(entry.Index)
 			if existingTerm != entry.Term {
 				for index := range r.proposeWaiters {
-					if index >= entry.Index { r.finishProposal(index, ErrProposeSuperseded) }
+					if index >= entry.Index { r.finishProposal(index, nil, ErrProposeSuperseded) }
 				}
 				r.log.Truncate(entry.Index)
 				r.log.Append(entry)
@@ -233,14 +233,17 @@ func (r *Node) applyEntries() {
 		}
 
 		entry := entries[0]
+        var result any
 		if r.fsm != nil && len(entry.Data) > 0 {
-			if _, err := r.fsm.Apply(entry); err != nil {
+            value,err := r.fsm.Apply(entry)
+			if err != nil {
 				r.failStable(fmt.Errorf("apply committed index %d: %w", entry.Index, err))
 				return
 			}
+            result=value
 		}
 		r.log.appliedIndex = nextIdx
 
-		r.finishProposal(nextIdx, nil)
+		r.finishProposal(nextIdx, result, nil)
 	}
 }
