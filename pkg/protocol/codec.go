@@ -440,6 +440,7 @@ func DecodePrewriteRequest(data []byte) (*PrewriteRequest, error) {
 		return nil, err
 	}
 
+	if numMuts > uint64(r.Remaining()/3) { return nil, core.ErrBufferOverflow }
 	mutations := make([]Mutation, numMuts)
 	for i := uint64(0); i < numMuts; i++ {
 		opByte, err := r.ReadByte()
@@ -461,6 +462,7 @@ func DecodePrewriteRequest(data []byte) (*PrewriteRequest, error) {
 		}
 	}
 
+	if r.Remaining()!=0 { return nil, core.ErrBufferOverflow }
 	return &PrewriteRequest{
 		TxnID:       core.TxnID(txnID),
 		PrimaryLock: primaryLock,
@@ -544,6 +546,7 @@ func DecodeCommitRequest(data []byte) (*CommitRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if numKeys>uint64(r.Remaining()) { return nil,core.ErrBufferOverflow }
 	keys := make([][]byte, numKeys)
 	for i := uint64(0); i < numKeys; i++ {
 		k, err := r.ReadBytes()
@@ -552,6 +555,7 @@ func DecodeCommitRequest(data []byte) (*CommitRequest, error) {
 		}
 		keys[i] = k
 	}
+	if r.Remaining()!=0 { return nil,core.ErrBufferOverflow }
 	return &CommitRequest{
 		TxnID:    core.TxnID(txnID),
 		CommitTS: commitTS,
@@ -626,6 +630,7 @@ func DecodeRollbackRequest(data []byte) (*RollbackRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if numKeys>uint64(r.Remaining()) { return nil,core.ErrBufferOverflow }
 	keys := make([][]byte, numKeys)
 	for i := uint64(0); i < numKeys; i++ {
 		k, err := r.ReadBytes()
@@ -634,6 +639,7 @@ func DecodeRollbackRequest(data []byte) (*RollbackRequest, error) {
 		}
 		keys[i] = k
 	}
+	if r.Remaining()!=0 { return nil,core.ErrBufferOverflow }
 	return &RollbackRequest{
 		TxnID: core.TxnID(txnID),
 		Keys:  keys,

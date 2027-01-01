@@ -1,0 +1,195 @@
+package raft
+
+import (
+    "bytes"
+    "encoding/json"
+    "fmt"
+    "sort"
+    "unicode/utf8"
+
+    "github.com/Aneesh495/meridian/pkg/core"
+    "github.com/Aneesh495/meridian/pkg/hlc"
+    "github.com/Aneesh495/meridian/pkg/protocol"
+)
+
+// A successful Raft apply is not necessarily an accepted transaction.
+// Semantic conflicts are deterministic results, not errors that halt replay.
+type ReplicatedTxnResult struct { Accepted bool; Reason string }
+
+type ReplicatedTxnDecision struct {
+    State string `json:"state"`
+    CommitTS hlc.Timestamp `json:"commit_ts"`
+}
+
+type replicatedIntent struct {
+    Owner core.TxnID `json:"owner"`
+    Primary []byte `json:"primary"`
+    Op core.OpType `json:"op"`
+    Value []byte `json:"value"`
+    StartTS hlc.Timestamp `json:"start_ts"`
+    MinimumTS hlc.Timestamp `json:"minimum_ts"`
+    TTL uint64 `json:"ttl"`
+}
+
+type replicatedDecisionKey struct { Key string; Owner core.TxnID }
+
+func validOwner(owner core.TxnID) bool { return owner!="" && utf8.ValidString(string(owner)) }
+func validReplicatedIntent(i replicatedIntent) bool {
+    return validOwner(i.Owner) && len(i.Primary)>0 && (i.Op==core.OpPut||i.Op==core.OpDelete) &&
+        !i.StartTS.IsZero() && !i.MinimumTS.Less(i.StartTS)
+}
+func sameReplicatedIntent(a,b replicatedIntent) bool {
+    return a.Owner==b.Owner && a.Op==b.Op && bytes.Equal(a.Primary,b.Primary) &&
+        bytes.Equal(a.Value,b.Value) && a.StartTS.Equal(b.StartTS) &&
+        a.MinimumTS.Equal(b.MinimumTS) && a.TTL==b.TTL
+}
+func acceptedTxn() (any,error) { return ReplicatedTxnResult{Accepted:true},nil }
+func rejectedTxn(reason string) (any,error) { return ReplicatedTxnResult{Reason:reason},nil }
+
+// QueryTxnDecision is local state inspection, not a linearizable network read.
+// A caller must first establish a committed/applied Raft barrier.
+func (fsm *KeyValueFSM) QueryTxnDecision(key []byte, owner core.TxnID) ReplicatedTxnDecision {
+    fsm.mu.RLock();defer fsm.mu.RUnlock()
+    if decision,ok:=fsm.decisions[replicatedDecisionKey{string(key),owner}];ok {return decision}
+    if intent,ok:=fsm.intents[string(key)];ok && intent.Owner==owner {return ReplicatedTxnDecision{State:"prepared"}}
+    return ReplicatedTxnDecision{State:"absent"}
+}
+
+// The existing wire request encodings are reused within one Raft group.
+// There is no wall-clock expiration or cross-group routing in this FSM.
+func (fsm *KeyValueFSM) applyTransaction(entry protocol.RaftLogEntry) (any,error) {
+    switch entry.Type {
+    case core.OpTxnPrepare:
+        req,err:=protocol.DecodePrewriteRequest(entry.Data)
+        if err!=nil{return nil,err}
+        if !bytes.Equal(protocol.EncodePrewriteRequest(req),entry.Data) {return nil,fmt.Errorf("noncanonical transaction prepare")}
+        if !validOwner(req.TxnID)||len(req.Mutations)==0 {return rejectedTxn("invalid prepare")}
+        intents:=make(map[string]replicatedIntent,len(req.Mutations))
+        for _,mut:=range req.Mutations {
+            key:=string(mut.Key)
+            i:=replicatedIntent{Owner:req.TxnID,Primary:req.PrimaryLock,Op:mut.Op,Value:mut.Value,
+                StartTS:req.StartTS,MinimumTS:req.MinCommitTS,TTL:req.LockTTL}
+            if len(mut.Key)==0||!validReplicatedIntent(i) {return rejectedTxn("invalid prepare intent")}
+            if _,duplicate:=intents[key];duplicate {return rejectedTxn("duplicate prepare key")}
+            if _,terminal:=fsm.decisions[replicatedDecisionKey{key,req.TxnID}];terminal{return rejectedTxn("transaction already resolved")}
+            if existing,locked:=fsm.intents[key];locked&&!sameReplicatedIntent(existing,i) {return rejectedTxn("key already prepared")}
+            intents[key]=i
+        }
+        // Preflight every mutation before changing any key in the group.
+        for key,i:=range intents {fsm.intents[key]=i}
+        return acceptedTxn()
+
+    case core.OpTxnCommit:
+        req,err:=protocol.DecodeCommitRequest(entry.Data)
+        if err!=nil{return nil,err}
+        if !bytes.Equal(protocol.EncodeCommitRequest(req),entry.Data){return nil,fmt.Errorf("noncanonical transaction commit")}
+        if !validOwner(req.TxnID)||req.CommitTS.IsZero()||len(req.Keys)==0{return rejectedTxn("invalid commit")}
+        seen:=make(map[string]bool,len(req.Keys))
+        for _,raw:=range req.Keys {
+            key:=string(raw)
+            if len(raw)==0||seen[key] {return rejectedTxn("invalid or duplicate commit key")}
+            seen[key]=true
+            if d,ok:=fsm.decisions[replicatedDecisionKey{key,req.TxnID}];ok{
+                if d.State!="committed"||!d.CommitTS.Equal(req.CommitTS){return rejectedTxn("conflicting terminal decision")}
+                continue
+            }
+            intent,ok:=fsm.intents[key]
+            if !ok||intent.Owner!=req.TxnID||req.CommitTS.Less(intent.MinimumTS){return rejectedTxn("missing matching prepare or invalid timestamp")}
+        }
+        for key:=range seen {
+            identity:=replicatedDecisionKey{key,req.TxnID}
+            if _,resolved:=fsm.decisions[identity];resolved {continue}
+            i:=fsm.intents[key]
+            if i.Op==core.OpPut {fsm.data[key]=append([]byte(nil),i.Value...)} else {delete(fsm.data,key)}
+            delete(fsm.intents,key)
+            fsm.decisions[identity]=ReplicatedTxnDecision{State:"committed",CommitTS:req.CommitTS}
+        }
+        return acceptedTxn()
+
+    case core.OpTxnRollback:
+        req,err:=protocol.DecodeRollbackRequest(entry.Data)
+        if err!=nil{return nil,err}
+        if !bytes.Equal(protocol.EncodeRollbackRequest(req),entry.Data){return nil,fmt.Errorf("noncanonical transaction rollback")}
+        if !validOwner(req.TxnID)||len(req.Keys)==0{return rejectedTxn("invalid rollback")}
+        seen:=make(map[string]bool,len(req.Keys))
+        for _,raw:=range req.Keys {
+            key:=string(raw)
+            if len(raw)==0||seen[key]{return rejectedTxn("invalid or duplicate rollback key")}
+            seen[key]=true
+            if d,ok:=fsm.decisions[replicatedDecisionKey{key,req.TxnID}];ok && d.State=="committed" {return rejectedTxn("already committed")}
+        }
+        for key:=range seen {
+            if i,ok:=fsm.intents[key];ok&&i.Owner==req.TxnID {
+                delete(fsm.intents,key)
+                fsm.decisions[replicatedDecisionKey{key,req.TxnID}]=ReplicatedTxnDecision{State:"rolledback"}
+            }
+        }
+        return acceptedTxn()
+    }
+    return nil,fmt.Errorf("unknown replicated transaction operation")
+}
+
+// JSON string map keys lose arbitrary non-UTF8 bytes. Use sorted byte keys
+// in the versioned image; ordinary legacy KV snapshots remain readable.
+type snapshotValue struct { Key []byte `json:"key"`; Value []byte `json:"value"` }
+type snapshotIntent struct { Key []byte `json:"key"`; Intent replicatedIntent `json:"intent"` }
+type snapshotDecision struct { Key []byte `json:"key"`; Owner core.TxnID `json:"owner"`; Decision ReplicatedTxnDecision `json:"decision"` }
+type txnFSMSnapshot struct {
+    Kind string `json:"kind"`
+    Version int `json:"version"`
+    Values []snapshotValue `json:"values"`
+    Intents []snapshotIntent `json:"intents"`
+    Decisions []snapshotDecision `json:"decisions"`
+}
+func (fsm *KeyValueFSM) snapshotTransactions() ([]byte,error) {
+    out:=txnFSMSnapshot{Kind:"meridian-txn-fsm",Version:1}
+    for k,v:=range fsm.data {out.Values=append(out.Values,snapshotValue{[]byte(k),v})}
+    for k,v:=range fsm.intents {out.Intents=append(out.Intents,snapshotIntent{[]byte(k),v})}
+    for k,v:=range fsm.decisions {out.Decisions=append(out.Decisions,snapshotDecision{[]byte(k.Key),k.Owner,v})}
+    sort.Slice(out.Values,func(i,j int)bool{return bytes.Compare(out.Values[i].Key,out.Values[j].Key)<0})
+    sort.Slice(out.Intents,func(i,j int)bool{return bytes.Compare(out.Intents[i].Key,out.Intents[j].Key)<0})
+    sort.Slice(out.Decisions,func(i,j int)bool {
+        a,b:=out.Decisions[i],out.Decisions[j]
+        if cmp:=bytes.Compare(a.Key,b.Key);cmp!=0{return cmp<0}
+        return a.Owner<b.Owner
+    })
+    return json.Marshal(out)
+}
+func (fsm *KeyValueFSM) restoreTransactions(payload []byte) error {
+    var raw map[string]json.RawMessage
+    if err:=json.Unmarshal(payload,&raw);err!=nil{return err}
+    var kind string
+    _=json.Unmarshal(raw["kind"],&kind)
+    values:=make(map[string][]byte)
+    intents:=make(map[string]replicatedIntent)
+    decisions:=make(map[replicatedDecisionKey]ReplicatedTxnDecision)
+    if kind!="meridian-txn-fsm" {
+        if err:=json.Unmarshal(payload,&values);err!=nil{return err}
+        if values==nil {return fmt.Errorf("nil KV snapshot")}
+    } else {
+        var in txnFSMSnapshot
+        dec:=json.NewDecoder(bytes.NewReader(payload));dec.DisallowUnknownFields()
+        if err:=dec.Decode(&in);err!=nil{return err}
+        if in.Version!=1{return fmt.Errorf("unsupported transaction snapshot version")}
+        for _,v:=range in.Values {
+            k:=string(v.Key);if _,duplicate:=values[k];duplicate{return fmt.Errorf("duplicate snapshot key")}
+            values[k]=v.Value
+        }
+        for _,d:=range in.Decisions {
+            k:=replicatedDecisionKey{string(d.Key),d.Owner}
+            if _,duplicate:=decisions[k];duplicate||len(d.Key)==0||!validOwner(d.Owner){return fmt.Errorf("invalid snapshot decision")}
+            if d.Decision.State=="committed" {
+                if d.Decision.CommitTS.IsZero(){return fmt.Errorf("missing decision timestamp")}
+            } else if d.Decision.State!="rolledback"||!d.Decision.CommitTS.IsZero(){return fmt.Errorf("invalid terminal state")}
+            decisions[k]=d.Decision
+        }
+        for _,i:=range in.Intents {
+            k:=string(i.Key)
+            if _,duplicate:=intents[k];duplicate||len(i.Key)==0||!validReplicatedIntent(i.Intent){return fmt.Errorf("invalid snapshot intent")}
+            if _,terminal:=decisions[replicatedDecisionKey{k,i.Intent.Owner}];terminal{return fmt.Errorf("terminal intent in snapshot")}
+            intents[k]=i.Intent
+        }
+    }
+    fsm.data,fsm.intents,fsm.decisions=values,intents,decisions
+    return nil
+}
