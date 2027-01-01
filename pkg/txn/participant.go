@@ -1,6 +1,8 @@
 package txn
 
 import (
+	"errors"
+
 	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/protocol"
 	"github.com/Aneesh495/meridian/pkg/storage"
@@ -73,13 +75,14 @@ func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.Commi
 
 // HandleRollback cleans up active locks when a transaction aborts.
 func (p *Participant) HandleRollback(req *protocol.RollbackRequest) (*protocol.RollbackResponse, error) {
+	var cleanupErr error
 	for _, key := range req.Keys {
 		if err := p.storage.RollbackOwnedLock(key, req.TxnID); err != nil {
-			return &protocol.RollbackResponse{
-				Success: false,
-				Error:   err.Error(),
-			}, nil
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
+	}
+	if cleanupErr != nil {
+		return &protocol.RollbackResponse{Success: false, Error: cleanupErr.Error()}, nil
 	}
 
 	p.woundWait.CleanTxn(req.TxnID)
