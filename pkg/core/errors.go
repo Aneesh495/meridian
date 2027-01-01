@@ -13,6 +13,7 @@ var (
 	ErrTxnConflict            = errors.New("meridian: transaction write conflict")
 	ErrTxnAborted             = errors.New("meridian: transaction was aborted")
 	ErrTxnNotActive           = errors.New("meridian: transaction is not in active state")
+	ErrWriteOutcomeUnknown    = errors.New("meridian: durable write outcome unknown")
 	ErrLockTimeout            = errors.New("meridian: lock acquisition timeout")
 	ErrDeadlockVictim          = errors.New("meridian: transaction wounded to prevent deadlock")
 	ErrNotLeader              = errors.New("meridian: node is not the consensus leader")

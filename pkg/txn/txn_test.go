@@ -284,3 +284,48 @@ func TestCommitReportsFailedSecondaryAndContinuesHealthyParticipants(t *testing.
 		t.Errorf("later healthy participant was not committed: %q %v", value, err)
 	}
 }
+
+func TestUncertainPrimaryDecisionRetainsOtherPreparedIntents(t *testing.T) {
+	primary, e1, opts := ownershipFixture(t)
+	secondary, e2, _ := ownershipFixture(t)
+	primary.shardID, secondary.shardID = 1, 2
+	// A deterministic lost-result seam after an actual disk-backed primary
+	// commit. It models an ambiguous response, not a failed primary write.
+	primary.commitStorage = func(key []byte, id core.TxnID, ts hlc.Timestamp) error {
+		if err := e1.CommitOwnedLock(key, id, ts); err != nil {
+			return err
+		}
+		return core.ErrWriteOutcomeUnknown
+	}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	coord := NewCoordinator(clock, exactParticipantLookup{"a": primary, "b": secondary}, NewWoundWaitEngine())
+	tx := coord.Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("primary"))
+	tx.Put([]byte("b"), []byte("secondary"))
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Errorf("unknown primary outcome was lost: %v", err)
+	}
+	if tx.status == core.TxnAborted || tx.status == core.TxnCommitted {
+		t.Errorf("ambiguous outcome falsely marked terminal: %v", tx.status)
+	}
+	if err := tx.Rollback(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Errorf("rollback hid ambiguous primary: %v", err)
+	}
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Errorf("retry did not preserve ambiguous outcome: %v", err)
+	}
+	if _, _, err := e2.Get([]byte("b"), clock.Now()); !errors.Is(err, core.ErrKeyLocked) {
+		t.Errorf("secondary intent discarded despite ambiguous primary: %v", err)
+	}
+	if err := e1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := storage.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if value, _, err := reopened.Get([]byte("a"), clock.Now()); err != nil || string(value) != "primary" {
+		t.Errorf("actual durable primary decision missing after reopen: %q %v", value, err)
+	}
+}

@@ -179,7 +179,7 @@ func (tx *Transaction) Commit() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 
-	if tx.status == core.TxnCommitted && tx.commitErr != nil {
+	if tx.commitErr != nil {
 		return tx.commitErr
 	}
 	if tx.status != core.TxnActive {
@@ -276,12 +276,23 @@ func (tx *Transaction) Commit() error {
 
 	commitResp, err := primaryPart.HandleCommit(commitReq)
 	if err != nil || commitResp == nil || !commitResp.Success {
-		cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
 		detail := ""
 		if commitResp != nil {
 			detail = commitResp.Error
 		}
-		return errors.Join(phaseFailure("primary commit", err, commitResp != nil, detail), cleanupErr)
+		failure := phaseFailure("primary commit", err, commitResp != nil, detail)
+		if err != nil || commitResp == nil {
+			// An error or absent response after requesting the primary decision
+			// is not proof that the primary aborted. Preserve prepared intents
+			// and the original timestamp for a future recovery protocol.
+			tx.status = core.TxnPrewritten
+			tx.commitErr = errors.Join(core.ErrWriteOutcomeUnknown, failure)
+			return tx.commitErr
+		}
+		// An explicit local negative response without an ambiguous write
+		// error is a known rejection before the primary decision.
+		cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
+		return errors.Join(failure, cleanupErr)
 	}
 
 	// Primary committed! Transaction is now officially committed.
@@ -332,8 +343,8 @@ func (tx *Transaction) Rollback() error {
 	if tx.status == core.TxnAborted {
 		return tx.abortErr
 	}
-	if tx.status == core.TxnCommitted && tx.commitErr != nil {
-		return tx.commitErr // committed decision cannot be rolled back
+	if tx.commitErr != nil {
+		return tx.commitErr // committed or uncertain decision cannot be rolled back
 	}
 	if tx.status != core.TxnActive {
 		return nil
