@@ -328,4 +328,9 @@ func TestUncertainPrimaryDecisionRetainsOtherPreparedIntents(t *testing.T) {
 	if value, _, err := reopened.Get([]byte("a"), clock.Now()); err != nil || string(value) != "primary" {
 		t.Errorf("actual durable primary decision missing after reopen: %q %v", value, err)
 	}
+	// Recover the already committed primary with its original owner/timestamp.
+	// This is an explicit local reconciliation, not automatic distributed recovery.
+	if err := reopened.CommitOwnedLock([]byte("a"), tx.TxnID(), tx.commitTS); err != nil {
+		t.Errorf("original primary commit could not be reconciled: %v", err)
+	}
 }
