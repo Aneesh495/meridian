@@ -211,3 +211,40 @@ func TestPreparedCohortPreflightRejectsDifferentLockIdentityAndTimestamp(t *test
         }
     })}
 }
+
+
+func TestRecoveredPrimaryCannotCommitMismatchedSecondaryAndRetainsIdentityInSnapshot(t *testing.T){
+    f:=newTwoGroupFixture(t);c:=f.coords[1];owner:=core.TxnID("mismatched-recovery")
+    first:=routedPrepare(owner,"apple","berry")
+    second:=routedPrepare(owner,"orange")
+    second.StartTS=hlc.NewTimestamp(150,0,1);second.MinCommitTS=second.StartTS
+    for _,r:=range []struct{shard core.ShardID;req *protocol.PrewriteRequest}{{1,first},{2,second}}{
+        result,err:=c.ProposeTxnWait(r.shard,core.OpTxnPrepare,protocol.EncodePrewriteRequest(r.req),time.Second)
+        if err!=nil||!result.Accepted{t.Fatal(result,err)}
+    }
+    in:=intentExample(owner);path:=filepath.Join(t.TempDir(),"intent.json")
+    if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+    result,err:=c.ProposeTxnWait(1,core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{
+        TxnID:owner,CommitTS:in.CommitTS,Keys:[][]byte{in.Primary.Key}}),time.Second)
+    if err!=nil||!result.Accepted{t.Fatal(result,err)}
+    for i:=0;i<2;i++{
+        receipt,err:=c.RecoverPreparedCommit(path,time.Second)
+        if !errors.Is(err,ErrSecondaryUnresolved)||receipt.Primary.State!="committed"||
+            len(receipt.Resolved)!=1||len(receipt.Pending)!=1||string(receipt.Pending[0].Key)!="orange"{
+            t.Fatal(receipt,err)
+        }
+        if state:=f.fsms[2][1].QueryTxnDecision([]byte("orange"),owner).State;state!="prepared"{t.Fatal(state)}
+        if _,ok:=f.fsms[2][1].Get("orange");ok{t.Fatal("wrong transaction start became visible")}
+    }
+    saved,err:=f.fsms[1][1].Snapshot();if err!=nil{t.Fatal(err)}
+    restored:=raft.NewKeyValueFSM();if err=restored.Restore(saved);err!=nil{t.Fatal(err)}
+    decision:=restored.QueryTxnDecision(in.Primary.Key,owner)
+    if decision.Prepare==nil||!bytes.Equal(decision.Prepare.Primary,in.Primary.Key)||
+        !decision.Prepare.StartTS.Equal(first.StartTS)||!decision.Prepare.MinimumTS.Equal(first.MinCommitTS){
+        t.Fatal("terminal prepare identity lost",decision)
+    }
+    decision.Prepare.Primary[0]='X'
+    if got:=restored.QueryTxnDecision(in.Primary.Key,owner);!bytes.Equal(got.Prepare.Primary,in.Primary.Key){
+        t.Fatal("query exposed mutable decision state")
+    }
+}

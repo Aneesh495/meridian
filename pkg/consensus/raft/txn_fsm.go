@@ -30,9 +30,18 @@ func (r *Node) ProposeTxnWait(op core.OpType,data []byte,timeout time.Duration)(
     return result,nil
 }
 
+// ReplicatedPrepareIdentity is the immutable lock identity observed through
+// the same committed Raft read as the decision.
+type ReplicatedPrepareIdentity struct {
+    Primary []byte `json:"primary"`
+    StartTS hlc.Timestamp `json:"start_ts"`
+    MinimumTS hlc.Timestamp `json:"minimum_ts"`
+}
+
 type ReplicatedTxnDecision struct {
     State string `json:"state"`
     CommitTS hlc.Timestamp `json:"commit_ts"`
+    Prepare *ReplicatedPrepareIdentity `json:"prepare,omitempty"`
 }
 
 type replicatedIntent struct {
@@ -57,6 +66,17 @@ func sameReplicatedIntent(a,b replicatedIntent) bool {
         bytes.Equal(a.Value,b.Value) && a.StartTS.Equal(b.StartTS) &&
         a.MinimumTS.Equal(b.MinimumTS) && a.TTL==b.TTL
 }
+func (i replicatedIntent) prepareIdentity() *ReplicatedPrepareIdentity {
+    return &ReplicatedPrepareIdentity{Primary:bytes.Clone(i.Primary),StartTS:i.StartTS,MinimumTS:i.MinimumTS}
+}
+func cloneDecision(d ReplicatedTxnDecision) ReplicatedTxnDecision {
+    if d.Prepare!=nil {
+        p:=*d.Prepare
+        p.Primary=bytes.Clone(p.Primary)
+        d.Prepare=&p
+    }
+    return d
+}
 func acceptedTxn() (any,error) { return ReplicatedTxnResult{Accepted:true},nil }
 func rejectedTxn(reason string) (any,error) { return ReplicatedTxnResult{Reason:reason},nil }
 
@@ -68,8 +88,8 @@ func (fsm *KeyValueFSM) QueryTxnDecision(key []byte, owner core.TxnID) Replicate
 }
 
 func (fsm *KeyValueFSM) queryTxnDecisionLocked(key []byte,owner core.TxnID) ReplicatedTxnDecision {
-    if decision,ok:=fsm.decisions[replicatedDecisionKey{string(key),owner}];ok {return decision}
-    if intent,ok:=fsm.intents[string(key)];ok && intent.Owner==owner {return ReplicatedTxnDecision{State:"prepared"}}
+    if decision,ok:=fsm.decisions[replicatedDecisionKey{string(key),owner}];ok {return cloneDecision(decision)}
+    if intent,ok:=fsm.intents[string(key)];ok && intent.Owner==owner {return ReplicatedTxnDecision{State:"prepared",Prepare:intent.prepareIdentity()}}
     return ReplicatedTxnDecision{State:"absent"}
 }
 
@@ -120,7 +140,7 @@ func (fsm *KeyValueFSM) applyTransaction(entry protocol.RaftLogEntry) (any,error
             i:=fsm.intents[key]
             if i.Op==core.OpPut {fsm.data[key]=append([]byte(nil),i.Value...)} else {delete(fsm.data,key)}
             delete(fsm.intents,key)
-            fsm.decisions[identity]=ReplicatedTxnDecision{State:"committed",CommitTS:req.CommitTS}
+            fsm.decisions[identity]=ReplicatedTxnDecision{State:"committed",CommitTS:req.CommitTS,Prepare:i.prepareIdentity()}
         }
         return acceptedTxn()
 
@@ -137,13 +157,17 @@ func (fsm *KeyValueFSM) applyTransaction(entry protocol.RaftLogEntry) (any,error
             if d,ok:=fsm.decisions[replicatedDecisionKey{key,req.TxnID}];ok && d.State=="committed" {return rejectedTxn("already committed")}
         }
         for key:=range seen {
+            identity:=replicatedDecisionKey{key,req.TxnID}
+            if _,resolved:=fsm.decisions[identity];resolved {continue}
+            var prepared *ReplicatedPrepareIdentity
             if i,ok:=fsm.intents[key];ok&&i.Owner==req.TxnID {
+                prepared=i.prepareIdentity()
                 delete(fsm.intents,key)
             }
             // An admitted rollback is terminal for this owner/key even
             // before prepare arrives. Preserve other owners' locks while
             // fencing delayed prepares and commit attempts of this owner.
-            fsm.decisions[replicatedDecisionKey{key,req.TxnID}]=ReplicatedTxnDecision{State:"rolledback"}
+            fsm.decisions[identity]=ReplicatedTxnDecision{State:"rolledback",Prepare:prepared}
         }
         return acceptedTxn()
     }
@@ -202,6 +226,12 @@ func (fsm *KeyValueFSM) restoreTransactions(payload []byte) error {
             if d.Decision.State=="committed" {
                 if d.Decision.CommitTS.IsZero(){return fmt.Errorf("missing decision timestamp")}
             } else if d.Decision.State!="rolledback"||!d.Decision.CommitTS.IsZero(){return fmt.Errorf("invalid terminal state")}
+            if p:=d.Decision.Prepare;p!=nil{
+                if len(p.Primary)==0||p.StartTS.IsZero()||p.MinimumTS.Less(p.StartTS)||
+                    (d.Decision.State=="committed"&&d.Decision.CommitTS.Less(p.MinimumTS)){
+                    return fmt.Errorf("invalid snapshot decision prepare identity")
+                }
+            }
             decisions[k]=d.Decision
         }
         for _,i:=range in.Intents {

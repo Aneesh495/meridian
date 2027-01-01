@@ -155,6 +155,16 @@ func(c *Coordinator) CommitPrepared(path string,timeout time.Duration)(PreparedR
     return c.resolvePrepared(path,timeout,true)
 }
 
+func verifyPreparedIdentity(state raft.ReplicatedTxnDecision,primary []byte,
+    start *hlc.Timestamp,commit *hlc.Timestamp)error{
+    p:=state.Prepare
+    if p==nil||!bytes.Equal(p.Primary,primary)||p.StartTS.IsZero()||
+        (start!=nil&&!p.StartTS.Equal(*start))||(commit!=nil&&commit.Less(p.MinimumTS)){
+        return fmt.Errorf("%w: incompatible prepared lock identity or timestamp",core.ErrTxnConflict)
+    }
+    return nil
+}
+
 func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate bool)(PreparedRecoveryReceipt,error){
     var receipt PreparedRecoveryReceipt
     in,_,err:=readPreparedJournal(path)
@@ -175,6 +185,10 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
     receipt.Primary,err=query()
     if err!=nil{return receipt,errors.Join(ErrDecisionUnresolved,err)}
     if initiate && receipt.Primary.State=="prepared" {
+        if err=verifyPreparedIdentity(receipt.Primary,in.Primary.Key,nil,&in.CommitTS);err!=nil{
+            return receipt,errors.Join(ErrDecisionUnresolved,err)
+        }
+        start:=receipt.Primary.Prepare.StartTS
         // A descriptor is not proof of prepare. Before initiating the
         // primary decision, require each frozen secondary to be observed
         // prepared for this owner at a quorum-backed read. A partition or
@@ -184,6 +198,9 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
             state,err:=c.QueryTxnDecision(k.Shard,k.Key,in.Owner,remaining())
             if err!=nil{return receipt,errors.Join(ErrDecisionUnresolved,err)}
             if state.State!="prepared" {return receipt,fmt.Errorf("%w: secondary %d/%x is %s",ErrDecisionUnresolved,k.Shard,k.Key,state.State)}
+            if err=verifyPreparedIdentity(state,in.Primary.Key,&start,&in.CommitTS);err!=nil{
+                return receipt,errors.Join(ErrDecisionUnresolved,err)
+            }
         }
         data:=protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:in.Owner,CommitTS:in.CommitTS,Keys:[][]byte{in.Primary.Key}})
         if remaining()<=0{return receipt,errors.Join(ErrDecisionUnresolved,raft.ErrProposeTimeout)}
@@ -204,6 +221,14 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
     default:
         return receipt,ErrDecisionUnresolved
     }
+    var start *hlc.Timestamp
+    if receipt.Primary.Prepare!=nil {
+        if err=verifyPreparedIdentity(receipt.Primary,in.Primary.Key,nil,nil);err!=nil{
+            return receipt,errors.Join(ErrDecisionUnresolved,err)
+        }
+        ts:=receipt.Primary.Prepare.StartTS
+        start=&ts
+    }
     receipt.Pending=nil
     var combined error
     for _,k:=range in.Secondaries{
@@ -219,6 +244,26 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
         if remaining()<=0{
             receipt.Pending=append(receipt.Pending,k)
             combined=errors.Join(combined,raft.ErrProposeTimeout)
+            continue
+        }
+        // A recovered terminal primary authorizes only matching prepared
+        // locks, not every lock that happens to reuse the same owner.
+        state,err:=c.QueryTxnDecision(k.Shard,k.Key,in.Owner,remaining())
+        if err==nil && state.State=="prepared" {
+            var commit *hlc.Timestamp
+            if receipt.Primary.State=="committed" {
+                commit=&in.CommitTS
+                if start==nil {err=errors.New("legacy primary decision lacks prepare identity")}
+            }
+            if err==nil {err=verifyPreparedIdentity(state,in.Primary.Key,start,commit)}
+        }
+        if err==nil && state.Prepare!=nil && state.State!="prepared" {
+            err=verifyPreparedIdentity(state,in.Primary.Key,start,nil)
+        }
+        if err!=nil||remaining()<=0 {
+            receipt.Pending=append(receipt.Pending,k)
+            if err==nil {err=raft.ErrProposeTimeout}
+            combined=errors.Join(combined,fmt.Errorf("secondary %d/%x: %w",k.Shard,k.Key,err))
             continue
         }
         result,err:=c.ProposeTxnWait(k.Shard,op,data,remaining())
