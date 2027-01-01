@@ -2,11 +2,15 @@ package storage
 
 import (
 	"bytes"
+	"errors"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
 
+	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/hlc"
+	"github.com/Aneesh495/meridian/pkg/storage/mvcc"
 	"github.com/Aneesh495/meridian/pkg/storage/wal"
 )
 
@@ -64,5 +68,100 @@ func TestStorageEngineEndToEndCrashRecovery(t *testing.T) {
 		if ts.WallTime != int64(i*10) {
 			t.Fatalf("timestamp mismatch: expected %d, got %d", i*10, ts.WallTime)
 		}
+	}
+}
+
+
+func TestDurablePreparedIntentsAndResolvedLocksSurviveRestart(t *testing.T) {
+	opts := Options{DataDir: t.TempDir(), MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096}
+	start := hlc.NewTimestamp(10, 0, 1)
+	commit := hlc.NewTimestamp(20, 0, 1)
+	read := hlc.NewTimestamp(30, 0, 1)
+	engine, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	if err := engine.Put([]byte("delete"), []byte("previous"), hlc.NewTimestamp(1, 0, 1)); err != nil { t.Fatal(err) }
+	for _, key := range []string{"put", "rollback", "delete"} {
+		op := core.OpPut
+		if key == "delete" { op = core.OpDelete }
+		lock := &mvcc.Lock{Primary: []byte("put"), TxnID: "prepared", StartTS: start,
+			MinCommitTS: commit, TTL: 500, Op: op, Value: []byte("value-"+key)}
+		if err := engine.PutLock([]byte(key), lock); err != nil { t.Fatal(err) }
+	}
+	if err := engine.Close(); err != nil { t.Fatal(err) }
+	engine, err = Open(opts)
+	if err != nil { t.Fatal(err) }
+	for _, key := range []string{"put", "rollback", "delete"} {
+		lock, found, err := engine.mvcc.GetLockChecked([]byte(key))
+		if err != nil || !found { t.Fatalf("prepared %s missing after reopen: %v", key, err) }
+		if lock.TxnID != "prepared" || string(lock.Primary) != "put" || lock.StartTS != start ||
+			lock.MinCommitTS != commit || lock.TTL != 500 || string(lock.Value) != "value-"+key {
+			t.Fatalf("prepared %s lost identity or payload: %+v", key, lock)
+		}
+		if _, _, err := engine.Get([]byte(key), read); !errors.Is(err, core.ErrKeyLocked) {
+			t.Fatalf("prepared %s no longer blocks reads: %v", key, err)
+		}
+	}
+	if err := engine.RollbackOwnedLock([]byte("rollback"), "foreign"); err != nil { t.Fatal(err) }
+	if _, _, err := engine.Get([]byte("rollback"), read); !errors.Is(err, core.ErrKeyLocked) {
+		t.Fatalf("foreign rollback removed restored lock: %v", err)
+	}
+	if err := engine.CommitOwnedLock([]byte("put"), "prepared", commit); err != nil { t.Fatal(err) }
+	if err := engine.CommitOwnedLock([]byte("delete"), "prepared", commit); err != nil { t.Fatal(err) }
+	if err := engine.RollbackOwnedLock([]byte("rollback"), "prepared"); err != nil { t.Fatal(err) }
+	if err := engine.Close(); err != nil { t.Fatal(err) }
+	engine, err = Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer engine.Close()
+	for _, key := range []string{"put", "rollback", "delete"} {
+		if _, found, err := engine.mvcc.GetLockChecked([]byte(key)); err != nil || found {
+			t.Fatalf("resolved %s resurrected after restart: found=%v err=%v", key, found, err)
+		}
+	}
+	if v, ts, err := engine.Get([]byte("put"), read); err != nil || string(v) != "value-put" || ts != commit {
+		t.Fatalf("committed prepared value missing: %q %v %v", v, ts, err)
+	}
+	for _, key := range []string{"rollback", "delete"} {
+		if _, _, err := engine.Get([]byte(key), read); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("resolved %s unexpectedly visible: %v", key, err)
+		}
+	}
+}
+
+
+func TestStorageRejectsMalformedVersionedIntentRecord(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := wal.NewWriter(dir, 4096, wal.SyncEveryWrite)
+	if err != nil { t.Fatal(err) }
+	if err := writer.Append(wal.Record{Type: core.OpTxnPrepare, Index: 1, Payload: []byte(`{"version":99,"txn_id":"broken"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil { t.Fatal(err) }
+	engine, err := Open(Options{DataDir: dir, MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite})
+	if err == nil {
+		engine.Close()
+		t.Fatal("malformed versioned intent was silently discarded")
+	}
+}
+
+
+func TestStorageRejectsMismatchedWALTransitionKind(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DataDir: dir, MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite}
+	engine, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	lock := &mvcc.Lock{TxnID: "owner", Primary: []byte("k"), StartTS: hlc.NewTimestamp(1, 0, 1), Op: core.OpPut}
+	if err := engine.PutLock([]byte("k"), lock); err != nil { t.Fatal(err) }
+	// Simulate a header kind that does not match the checksummed payload.
+	payload, err := json.Marshal(txnRecord{Version: 1, Kind: core.OpTxnCommit, Key: []byte("k"), TxnID: "owner",
+		CommitTS: hlc.NewTimestamp(2, 0, 1)})
+	if err != nil { t.Fatal(err) }
+	if err := engine.walWriter.Append(wal.Record{Type: core.OpTxnRollback, Index: engine.lastIndex+1, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Close(); err != nil { t.Fatal(err) }
+	reopened, err := Open(opts)
+	if err == nil {
+		reopened.Close()
+		t.Fatal("mismatched WAL transition kind was applied")
 	}
 }

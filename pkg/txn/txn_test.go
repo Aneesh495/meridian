@@ -249,11 +249,11 @@ func TestCommitReportsFailedSecondaryAndContinuesHealthyParticipants(t *testing.
 	}
 	defer e2.Close()
 	failing := NewParticipant(2, e2, NewLockTable(), NewWoundWaitEngine())
-	// Prewrite is an in-memory intent. The secondary commit must roll its
-	// tiny WAL segment. A directory at the next segment path causes a real
-	// O_EXCL create error, independently of process permissions.
-	if err := os.Mkdir(filepath.Join(dir, "0000000000000002.wal"), 0700); err != nil {
-		t.Fatal(err)
+	// Prewrite itself now creates a durable record (segment 2). Obstruct
+	// the successor only when the secondary commit is actually requested.
+	failing.commitStorage = func(key []byte, id core.TxnID, ts hlc.Timestamp) error {
+		if err := os.Mkdir(filepath.Join(dir, "0000000000000003.wal"), 0700); err != nil { t.Fatal(err) }
+		return e2.CommitOwnedLock(key, id, ts)
 	}
 	clock := hlc.NewClock(1, 250*time.Millisecond)
 	coord := NewCoordinator(clock, exactParticipantLookup{"a": primary, "b": failing, "c": healthy}, NewWoundWaitEngine())

@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -59,26 +61,11 @@ func Open(opts Options) (*Engine, error) {
 
 	mvccEngine := mvcc.NewEngine()
 
-	// Replay recovered WAL records into MVCC state
+	// Replay each mutation and intent transition in the original log order.
 	for _, rec := range recResult.Records {
-		switch rec.Type {
-		case core.OpPut:
-			var item struct {
-				Key   []byte        `json:"k"`
-				Value []byte        `json:"v"`
-				TS    hlc.Timestamp `json:"t"`
-			}
-			if err := json.Unmarshal(rec.Payload, &item); err == nil {
-				_ = mvccEngine.Put(item.Key, item.Value, item.TS)
-			}
-		case core.OpDelete:
-			var item struct {
-				Key []byte        `json:"k"`
-				TS  hlc.Timestamp `json:"t"`
-			}
-			if err := json.Unmarshal(rec.Payload, &item); err == nil {
-				_ = mvccEngine.Delete(item.Key, item.TS)
-			}
+		if err := replayStorageRecord(mvccEngine, rec); err != nil {
+			for _, seg := range recResult.Segments { _ = seg.Close() }
+			return nil, fmt.Errorf("storage replay index %d: %w", rec.Index, err)
 		}
 	}
 
@@ -106,6 +93,87 @@ func Open(opts Options) (*Engine, error) {
 		lastTerm:  recResult.LastTerm,
 		lastIndex: recResult.LastIndex,
 	}, nil
+}
+
+// txnRecord is a local, versioned WAL transition. Its operation is recorded
+// in the enclosing WAL header; the owner is checked before every resolution.
+type txnRecord struct {
+	Version  int           `json:"version"`
+	Kind     core.OpType   `json:"kind"`
+	Key      []byte        `json:"key"`
+	TxnID    core.TxnID    `json:"txn_id"`
+	Lock     *mvcc.Lock    `json:"lock,omitempty"`
+	CommitTS hlc.Timestamp `json:"commit_ts"`
+}
+
+func validIntent(lock *mvcc.Lock) bool {
+	return lock != nil && lock.TxnID != "" && (lock.Op == core.OpPut || lock.Op == core.OpDelete)
+}
+
+func decodeStoragePayload(payload []byte, dst any, required ...string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil { return err }
+	for _, field := range required {
+		if _, ok := fields[field]; !ok { return fmt.Errorf("missing WAL field %q", field) }
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst)
+}
+
+func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
+	switch rec.Type {
+	case core.OpPut, core.OpDelete:
+		var item *struct {
+			Key []byte `json:"k"`
+			Value []byte `json:"v"`
+			TS hlc.Timestamp `json:"t"`
+		}
+		required := []string{"k", "t"}
+		if rec.Type == core.OpPut { required = append(required, "v") }
+		if err := decodeStoragePayload(rec.Payload, &item, required...); err != nil { return err }
+		if item == nil { return fmt.Errorf("null committed WAL record") }
+		if rec.Type == core.OpPut { return engine.Put(item.Key, item.Value, item.TS) }
+		return engine.Delete(item.Key, item.TS)
+	case core.OpTxnPrepare, core.OpTxnCommit, core.OpTxnRollback:
+		var item *txnRecord
+		if err := decodeStoragePayload(rec.Payload, &item, "version", "kind", "key", "txn_id", "commit_ts"); err != nil { return err }
+		if item == nil || item.Version != 1 || item.Kind != rec.Type || item.TxnID == "" {
+			return fmt.Errorf("invalid versioned transaction WAL record")
+		}
+		if rec.Type == core.OpTxnPrepare {
+			if !validIntent(item.Lock) || item.Lock.TxnID != item.TxnID {
+				return fmt.Errorf("invalid prepared WAL intent")
+			}
+			return engine.PutLock(item.Key, item.Lock)
+		}
+		if item.Lock != nil { return fmt.Errorf("unexpected lock in resolution record") }
+		lock, found, err := engine.GetLockChecked(item.Key)
+		if err != nil { return err }
+		if !found || lock.TxnID != item.TxnID { return fmt.Errorf("resolution without matching prepared intent") }
+		if rec.Type == core.OpTxnCommit { return engine.CommitLock(item.Key, item.CommitTS) }
+		return engine.RollbackLock(item.Key)
+	default:
+		return fmt.Errorf("unsupported storage WAL operation %v", rec.Type)
+	}
+}
+
+func (e *Engine) appendTxnRecord(op core.OpType, item txnRecord) error {
+	item.Version = 1
+	item.Kind = op
+	payload, err := json.Marshal(item)
+	if err != nil { return err }
+	index := e.lastIndex + 1
+	if err := e.walWriter.Append(wal.Record{Type: op, Term: e.lastTerm, Index: index, Payload: payload}); err != nil {
+		return err
+	}
+	e.lastIndex = index
+	// Preparing and resolving require a durable boundary even when ordinary
+	// nontransactional writes are configured for periodic synchronization.
+	if e.opts.SyncMode != wal.SyncEveryWrite {
+		if err := e.walWriter.Sync(); err != nil { return err }
+	}
+	return nil
 }
 
 // Put writes and commits a key-value pair at commitTS, appending to WAL.
@@ -197,104 +265,87 @@ func (e *Engine) Get(key []byte, readTS hlc.Timestamp) ([]byte, hlc.Timestamp, e
 	return e.mvcc.Get(key, readTS)
 }
 
-// PutLock registers a 2PC write intent lock.
+// PutLock registers a prepared intent only after persisting the validated mutation.
 func (e *Engine) PutLock(key []byte, lock *mvcc.Lock) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if e.closed {
-		return core.ErrClosed
+	if e.closed { return core.ErrClosed }
+	if !validIntent(lock) { return fmt.Errorf("invalid prepared intent") }
+	err := e.mvcc.PutLockBeforePublish(key, lock, func() error {
+		return e.appendTxnRecord(core.OpTxnPrepare, txnRecord{Key: key, TxnID: lock.TxnID, Lock: lock})
+	})
+	if errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		// A possibly durable prepare must conservatively block conflicting
+		// access until recovery establishes the actual WAL prefix.
+		_ = e.mvcc.PutLock(key, lock)
 	}
-
-	return e.mvcc.PutLock(key, lock)
+	return err
 }
 
-// CommitLock resolves a 2PC write intent to a committed version.
+// CommitLock resolves the current intent (legacy local API).
 func (e *Engine) CommitLock(key []byte, commitTS hlc.Timestamp) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed { return core.ErrClosed }
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil { return err }
+	if !found { return core.ErrNotFound }
+	return e.commitOwnedLocked(key, lock, commitTS)
+}
 
-	if e.closed {
-		return core.ErrClosed
+// RollbackLock removes the current intent (legacy local API).
+func (e *Engine) RollbackLock(key []byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed { return core.ErrClosed }
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil || !found { return err }
+	return e.rollbackOwnedLocked(key, lock)
+}
+
+// CommitOwnedLock persists the owner's local resolution before MVCC publication.
+func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Timestamp) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed { return core.ErrClosed }
+	lock, found, err := e.mvcc.GetLockChecked(key)
+	if err != nil { return err }
+	if !found { return core.ErrNotFound }
+	if lock.TxnID != txnID || txnID == "" { return core.ErrKeyLocked }
+	return e.commitOwnedLocked(key, lock, commitTS)
+}
+
+func (e *Engine) commitOwnedLocked(key []byte, lock *mvcc.Lock, commitTS hlc.Timestamp) error {
+	if !validIntent(lock) { return fmt.Errorf("invalid intent resolution") }
+	if err := e.appendTxnRecord(core.OpTxnCommit, txnRecord{Key: key, TxnID: lock.TxnID, CommitTS: commitTS}); err != nil {
+		return err
 	}
-
 	if err := e.mvcc.CommitLock(key, commitTS); err != nil {
 		return fmt.Errorf("%w: committed WAL record but MVCC resolution failed: %v", core.ErrWriteOutcomeUnknown, err)
 	}
 	return nil
 }
 
-// RollbackLock removes a 2PC write intent without committing.
-func (e *Engine) RollbackLock(key []byte) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.closed {
-		return core.ErrClosed
-	}
-
-	return e.mvcc.RollbackLock(key)
-}
-
-// CommitOwnedLock persists a local committed version before resolving the owner's intent.
-// The storage mutex spans ownership validation, WAL append and MVCC publication.
-func (e *Engine) CommitOwnedLock(key []byte, txnID core.TxnID, commitTS hlc.Timestamp) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.closed {
-		return core.ErrClosed
-	}
-
-	lock, found, err := e.mvcc.GetLockChecked(key)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return core.ErrNotFound
-	}
-	if lock.TxnID != txnID || txnID == "" {
-		return core.ErrKeyLocked
-	}
-	if lock.Op != core.OpPut && lock.Op != core.OpDelete {
-		return fmt.Errorf("unsupported intent operation: %v", lock.Op)
-	}
-
-	// The existing OpPut/OpDelete WAL schema is also the replay schema.
-	payload, err := json.Marshal(struct {
-		Key   []byte        `json:"k"`
-		Value []byte        `json:"v"`
-		TS    hlc.Timestamp `json:"t"`
-	}{Key: key, Value: lock.Value, TS: commitTS})
-	if err != nil {
-		return err
-	}
-
-	index := e.lastIndex + 1
-	if err := e.walWriter.Append(wal.Record{Type: lock.Op, Term: e.lastTerm, Index: index, Payload: payload}); err != nil {
-		return err
-	}
-	e.lastIndex = index
-
-	return e.mvcc.CommitLock(key, commitTS)
-}
-
 // RollbackOwnedLock is idempotent for absent or unrelated intents.
 func (e *Engine) RollbackOwnedLock(key []byte, txnID core.TxnID) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if e.closed {
-		return core.ErrClosed
-	}
+	if e.closed { return core.ErrClosed }
 	lock, found, err := e.mvcc.GetLockChecked(key)
-	if err != nil {
+	if err != nil { return err }
+	if !found || lock.TxnID != txnID || txnID == "" { return nil }
+	return e.rollbackOwnedLocked(key, lock)
+}
+
+func (e *Engine) rollbackOwnedLocked(key []byte, lock *mvcc.Lock) error {
+	if !validIntent(lock) { return fmt.Errorf("invalid rollback intent") }
+	if err := e.appendTxnRecord(core.OpTxnRollback, txnRecord{Key: key, TxnID: lock.TxnID}); err != nil {
 		return err
 	}
-	if !found || lock.TxnID != txnID || txnID == "" {
-		return nil
+	if err := e.mvcc.RollbackLock(key); err != nil {
+		return fmt.Errorf("%w: rollback record persisted but MVCC resolution failed: %v", core.ErrWriteOutcomeUnknown, err)
 	}
-	return e.mvcc.RollbackLock(key)
+	return nil
 }
 
 // NewSnapshotIterator creates an iterator over keys with prefix visible at readTS.
