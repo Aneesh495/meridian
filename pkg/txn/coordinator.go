@@ -1,8 +1,10 @@
 package txn
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -109,8 +111,8 @@ func (tx *Transaction) Put(key []byte, value []byte) {
 
 	tx.writes[string(key)] = Mutation{
 		Op:    core.OpPut,
-		Key:   key,
-		Value: value,
+		Key:   bytes.Clone(key),
+		Value: bytes.Clone(value),
 	}
 }
 
@@ -121,7 +123,7 @@ func (tx *Transaction) Delete(key []byte) {
 
 	tx.writes[string(key)] = Mutation{
 		Op:  core.OpDelete,
-		Key: key,
+		Key: bytes.Clone(key),
 	}
 }
 
@@ -134,7 +136,7 @@ func (tx *Transaction) Get(key []byte) ([]byte, error) {
 		if mut.Op == core.OpDelete {
 			return nil, core.ErrNotFound
 		}
-		return mut.Value, nil
+		return bytes.Clone(mut.Value), nil
 	}
 	tx.mu.Unlock()
 
@@ -149,10 +151,21 @@ func (tx *Transaction) Get(key []byte) ([]byte, error) {
 	}
 
 	tx.mu.Lock()
-	tx.reads[string(key)] = val
+	tx.reads[string(key)] = bytes.Clone(val)
 	tx.mu.Unlock()
 
-	return val, nil
+	return bytes.Clone(val), nil
+}
+
+// orderedWriteKeys yields a bytewise stable order (Go strings compare bytes).
+// The caller must hold tx.mu; no participant identity or map order is used.
+func (tx *Transaction) orderedWriteKeys() []string {
+	keys := make([]string, 0, len(tx.writes))
+	for key := range tx.writes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Commit executes 2-Phase Commit across all participant shards.
@@ -178,16 +191,21 @@ func (tx *Transaction) Commit() error {
 
 	// Group mutations by participant
 	mutationsByPart := make(map[*Participant][]Mutation)
+	var orderedParts []*Participant
 	var primaryKey []byte
 	var primaryPart *Participant
 
-	for _, mut := range tx.writes {
+	for _, key := range tx.orderedWriteKeys() {
+		mut := tx.writes[key]
 		part, err := tx.coord.resolveParticipant(mut.Key)
 		if err != nil {
 			return err
 		}
+		if _, exists := mutationsByPart[part]; !exists {
+			orderedParts = append(orderedParts, part)
+		}
 		mutationsByPart[part] = append(mutationsByPart[part], mut)
-		if primaryKey == nil {
+		if primaryPart == nil {
 			primaryKey = mut.Key
 			primaryPart = part
 		}
@@ -214,7 +232,8 @@ func (tx *Transaction) Commit() error {
 	}
 
 	// Prewrite secondaries
-	for part, muts := range mutationsByPart {
+	for _, part := range orderedParts {
+		muts := mutationsByPart[part]
 		if part == primaryPart {
 			continue
 		}
@@ -260,7 +279,8 @@ func (tx *Transaction) Commit() error {
 	tx.status = core.TxnCommitted
 
 	// Asynchronously or sequentially commit all secondaries
-	for part, muts := range mutationsByPart {
+	for _, part := range orderedParts {
+		muts := mutationsByPart[part]
 		var secKeys [][]byte
 		for _, m := range muts {
 			if string(m.Key) != string(primaryKey) {

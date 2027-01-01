@@ -138,7 +138,7 @@ func TestTransactionOwnsBufferedMutationBytes(t *testing.T) {
 
 type recordingLookup struct {
 	participant *Participant
-	keys []string
+	keys        []string
 }
 
 func (r *recordingLookup) GetParticipant(key []byte) (*Participant, error) {
@@ -153,7 +153,7 @@ func TestTransactionRoutesKeysInCanonicalOrder(t *testing.T) {
 	want := []string{"a", "aa", "b", "c", "d", "z"}
 	for run := 0; run < 12; run++ {
 		tx := coord.Begin(DefaultOptions)
-		for i := len(want)-1; i >= 0; i-- {
+		for i := len(want) - 1; i >= 0; i-- {
 			tx.Put([]byte(want[(i+run)%len(want)]), []byte("value"))
 		}
 		lookup.keys = nil
