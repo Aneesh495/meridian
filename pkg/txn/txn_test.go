@@ -346,3 +346,116 @@ func TestUncertainPrimaryDecisionRetainsOtherPreparedIntents(t *testing.T) {
 		t.Fatalf("reconciled secondary mismatch: %q %v %v", value, ts, err)
 	}
 }
+
+func TestResolveCommitUsesRecoveredPrimaryAndFrozenParticipants(t *testing.T) {
+	primary, e1, opts := ownershipFixture(t)
+	secondary, e2, _ := ownershipFixture(t)
+	later, e3, _ := ownershipFixture(t)
+	foreign, e4, _ := ownershipFixture(t)
+	primary.shardID, secondary.shardID, later.shardID, foreign.shardID = 1, 2, 3, 4
+	primary.commitStorage = func(key []byte, id core.TxnID, ts hlc.Timestamp) error {
+		if err := e1.CommitOwnedLock(key, id, ts); err != nil { return err }
+		return core.ErrWriteOutcomeUnknown
+	}
+	routes := exactParticipantLookup{"a": primary, "b": secondary, "c": later, "d": foreign}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	tx := NewCoordinator(clock, routes, NewWoundWaitEngine()).Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("one"))
+	tx.Put([]byte("b"), []byte("two"))
+	tx.Put([]byte("c"), []byte("three"))
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("expected actual lost response after primary commit: %v", err)
+	}
+	resolve, ok := any(tx).(interface{ ResolveCommit() error })
+	if !ok { t.Fatal("coordinator cannot reconcile the durable primary decision") }
+	ts := tx.commitTS
+	tx.Put([]byte("d"), []byte("not part of prepared transaction"))
+	delete(routes, "a")
+	if err := resolve.ResolveCommit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Errorf("unavailable primary must stay unknown: %v", err)
+	}
+	if _, _, err := e2.Get([]byte("b"), clock.Now()); !errors.Is(err, core.ErrKeyLocked) {
+		t.Errorf("unknown primary changed secondary intent: %v", err)
+	}
+	if err := e1.Close(); err != nil { t.Fatal(err) }
+	reopened, err := storage.Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer reopened.Close()
+	routes["a"] = NewParticipant(1, reopened, NewLockTable(), NewWoundWaitEngine())
+	delete(routes, "b")
+	if err := resolve.ResolveCommit(); !errors.Is(err, ErrCommitIncomplete) {
+		t.Errorf("missing secondary must expose incomplete commit: %v", err)
+	}
+	if tx.status != core.TxnCommitted || tx.commitTS != ts {
+		t.Errorf("primary decision not preserved: %v %v", tx.status, tx.commitTS)
+	}
+	if got, stamp, err := e3.Get([]byte("c"), clock.Now()); err != nil || string(got) != "three" || stamp != ts {
+		t.Errorf("healthy later secondary not repaired: %q %v %v", got, stamp, err)
+	}
+	routes["b"] = secondary
+	if err := resolve.ResolveCommit(); err != nil { t.Fatalf("second repair: %v", err) }
+	if err := resolve.ResolveCommit(); err != nil { t.Fatalf("idempotent replay: %v", err) }
+	if got, stamp, err := e2.Get([]byte("b"), clock.Now()); err != nil || string(got) != "two" || stamp != ts {
+		t.Errorf("recovered secondary mismatch: %q %v %v", got, stamp, err)
+	}
+	if _, _, err := e4.Get([]byte("d"), clock.Now()); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("late staged mutation joined the frozen transaction: %v", err)
+	}
+}
+
+func TestResolveCommitDoesNotGuessFromPreparedPrimary(t *testing.T) {
+	primary, e1, _ := ownershipFixture(t)
+	secondary, e2, _ := ownershipFixture(t)
+	primary.commitStorage = func([]byte, core.TxnID, hlc.Timestamp) error {
+		return core.ErrWriteOutcomeUnknown
+	}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	tx := NewCoordinator(clock, exactParticipantLookup{"a": primary, "b": secondary}, NewWoundWaitEngine()).Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("one"))
+	tx.Put([]byte("b"), []byte("two"))
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) { t.Fatal(err) }
+	resolve, ok := any(tx).(interface{ ResolveCommit() error })
+	if !ok { t.Fatal("coordinator cannot inspect primary decision") }
+	if err := resolve.ResolveCommit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Errorf("prepare is not a terminal decision: %v", err)
+	}
+	for key, engine := range map[string]*storage.Engine{"a": e1, "b": e2} {
+		if decision, err := engine.QueryTxnDecision([]byte(key), tx.TxnID()); err != nil ||
+				decision.State != storage.TxnDecisionPrepared {
+			t.Errorf("prepared owner changed on %s: %+v %v", key, decision, err)
+		}
+	}
+}
+
+func TestResolveCommitCanCleanOnlyAfterDurablePrimaryRollback(t *testing.T) {
+	primary, e1, _ := ownershipFixture(t)
+	secondary, e2, _ := ownershipFixture(t)
+	primary.commitStorage = func([]byte, core.TxnID, hlc.Timestamp) error {
+		return core.ErrWriteOutcomeUnknown
+	}
+	routes := exactParticipantLookup{"a": primary, "b": secondary}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	tx := NewCoordinator(clock, routes, NewWoundWaitEngine()).Begin(DefaultOptions)
+	tx.Put([]byte("a"), []byte("one"))
+	tx.Put([]byte("b"), []byte("two"))
+	if err := tx.Commit(); !errors.Is(err, core.ErrWriteOutcomeUnknown) { t.Fatal(err) }
+	resolve, ok := any(tx).(interface{ ResolveCommit() error })
+	if !ok { t.Fatal("coordinator cannot reconcile the primary rollback") }
+	if err := e1.RollbackOwnedLock([]byte("a"), tx.TxnID()); err != nil { t.Fatal(err) }
+	delete(routes, "b")
+	err := resolve.ResolveCommit()
+	if !errors.Is(err, ErrTxnRolledBack) || !errors.Is(err, ErrRollbackIncomplete) {
+		t.Fatalf("durable rollback with missing secondary: %v", err)
+	}
+	routes["b"] = secondary
+	if err := resolve.ResolveCommit(); !errors.Is(err, ErrTxnRolledBack) || errors.Is(err, ErrRollbackIncomplete) {
+		t.Fatalf("rollback reconciliation: %v", err)
+	}
+	if _, _, err := e2.Get([]byte("b"), clock.Now()); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("secondary not durably rolled back: %v", err)
+	}
+	if decision, err := e2.QueryTxnDecision([]byte("b"), tx.TxnID()); err != nil ||
+			decision.State != storage.TxnDecisionRolledBack {
+		t.Fatalf("secondary rollback decision: %+v %v", decision, err)
+	}
+}
