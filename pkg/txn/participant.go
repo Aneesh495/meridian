@@ -69,10 +69,11 @@ func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.Commi
 			commit = p.storage.CommitOwnedLock
 		}
 		if err := commit(key, req.TxnID, req.CommitTS); err != nil {
-			return &protocol.CommitResponse{
-				Success: false,
-				Error:   err.Error(),
-			}, nil
+			response := &protocol.CommitResponse{Success: false, Error: err.Error()}
+			if errors.Is(err, core.ErrWriteOutcomeUnknown) {
+				return response, err
+			}
+			return response, nil
 		}
 	}
 

@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/binary"
+	"errors"
 	"sync"
 
 	"github.com/Aneesh495/meridian/pkg/core"
@@ -36,6 +37,8 @@ type Writer struct {
 	syncMode    SyncMode
 	lastIndex   core.Index
 	lastTerm    core.Term
+	uncertain   error
+	syncRecord  func(*Segment) error
 }
 
 // NewWriter creates a new WAL Writer in the specified directory starting with segment 1.
@@ -66,6 +69,9 @@ func NewWriterWithStartID(dir string, startID uint64, maxSegSize uint64, mode Sy
 func (w *Writer) Append(rec Record) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.uncertain != nil {
+		return w.uncertain
+	}
 
 	payloadLen := uint32(len(rec.Payload))
 	recordTotalSize := uint64(RecordHeaderSize + payloadLen)
@@ -86,11 +92,11 @@ func (w *Writer) Append(rec Record) error {
 	binary.BigEndian.PutUint32(header[21:25], crc)
 
 	if _, err := w.currSegment.file.Write(header[:]); err != nil {
-		return err
+		return w.markUncertain(err)
 	}
 	if payloadLen > 0 {
 		if _, err := w.currSegment.file.Write(rec.Payload); err != nil {
-			return err
+			return w.markUncertain(err)
 		}
 	}
 
@@ -99,10 +105,23 @@ func (w *Writer) Append(rec Record) error {
 	w.lastTerm = rec.Term
 
 	if w.syncMode == SyncEveryWrite {
-		return w.currSegment.Sync()
+		sync := w.syncRecord
+		if sync == nil {
+			sync = (*Segment).Sync
+		}
+		if err := sync(w.currSegment); err != nil {
+			return w.markUncertain(err)
+		}
 	}
 
 	return nil
+}
+
+func (w *Writer) markUncertain(err error) error {
+	// A partial write or unconfirmed sync may have left durable bytes.
+	// Do not append another record on a possibly torn or uncertain prefix.
+	w.uncertain = errors.Join(core.ErrWriteOutcomeUnknown, err)
+	return w.uncertain
 }
 
 // AppendBatch serializes the writes under one lock. A partial batch may persist on failure;
@@ -110,6 +129,9 @@ func (w *Writer) Append(rec Record) error {
 func (w *Writer) AppendBatch(records []Record) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.uncertain != nil {
+		return w.uncertain
+	}
 
 	for _, rec := range records {
 		payloadLen := uint32(len(rec.Payload))
@@ -175,6 +197,9 @@ func (w *Writer) rollSegmentLocked() error {
 func (w *Writer) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.uncertain != nil {
+		return w.uncertain
+	}
 	return w.currSegment.Sync()
 }
 

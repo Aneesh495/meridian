@@ -263,3 +263,45 @@ func TestWALRolloverCanRetryAfterCreateFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestWALUncertainSyncStopsFurtherWritesAndPreservesRecoveredRecord(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := NewWriter(dir, 4096, SyncEveryWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	// Model loss of the sync receipt after an actual successful disk sync.
+	writer.syncRecord = func(segment *Segment) error {
+		if err := segment.Sync(); err != nil {
+			return err
+		}
+		return errors.New("fixture lost sync receipt")
+	}
+	first := Record{Type: core.OpPut, Term: 1, Index: 1, Payload: []byte("committed")}
+	if err := writer.Append(first); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("expected uncertain append outcome: %v", err)
+	}
+	second := Record{Type: core.OpPut, Term: 1, Index: 2, Payload: []byte("must not append")}
+	if err := writer.Append(second); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("writer continued after uncertain prefix: %v", err)
+	}
+	if err := writer.AppendBatch([]Record{second}); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("batch bypassed uncertain prefix: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Recover(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, segment := range result.Segments {
+			_ = segment.Close()
+		}
+	}()
+	if len(result.Records) != 1 || result.LastIndex != 1 || !bytes.Equal(result.Records[0].Payload, first.Payload) {
+		t.Fatalf("unexpected recovered prefix: %+v", result.Records)
+	}
+}

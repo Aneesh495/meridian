@@ -218,7 +218,10 @@ func (e *Engine) CommitLock(key []byte, commitTS hlc.Timestamp) error {
 		return core.ErrClosed
 	}
 
-	return e.mvcc.CommitLock(key, commitTS)
+	if err := e.mvcc.CommitLock(key, commitTS); err != nil {
+		return fmt.Errorf("%w: committed WAL record but MVCC resolution failed: %v", core.ErrWriteOutcomeUnknown, err)
+	}
+	return nil
 }
 
 // RollbackLock removes a 2PC write intent without committing.
