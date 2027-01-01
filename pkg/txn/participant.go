@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Aneesh495/meridian/pkg/core"
+	"github.com/Aneesh495/meridian/pkg/hlc"
 	"github.com/Aneesh495/meridian/pkg/protocol"
 	"github.com/Aneesh495/meridian/pkg/storage"
 	"github.com/Aneesh495/meridian/pkg/storage/mvcc"
@@ -15,6 +16,7 @@ type Participant struct {
 	storage   *storage.Engine
 	lockTable *LockTable
 	woundWait *WoundWaitEngine
+	commitStorage func([]byte, core.TxnID, hlc.Timestamp) error
 }
 
 // NewParticipant creates a local shard transaction participant.
@@ -24,6 +26,7 @@ func NewParticipant(shardID core.ShardID, engine *storage.Engine, lt *LockTable,
 		storage:   engine,
 		lockTable: lt,
 		woundWait: ww,
+		commitStorage: engine.CommitOwnedLock,
 	}
 }
 
@@ -61,7 +64,11 @@ func (p *Participant) HandlePrewrite(req *protocol.PrewriteRequest) (*protocol.P
 // HandleCommit processes Phase 2 commit: converts locks to committed MVCC versions.
 func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.CommitResponse, error) {
 	for _, key := range req.Keys {
-		if err := p.storage.CommitOwnedLock(key, req.TxnID, req.CommitTS); err != nil {
+		commit := p.commitStorage
+		if commit == nil {
+			commit = p.storage.CommitOwnedLock
+		}
+		if err := commit(key, req.TxnID, req.CommitTS); err != nil {
 			return &protocol.CommitResponse{
 				Success: false,
 				Error:   err.Error(),
