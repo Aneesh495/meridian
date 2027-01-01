@@ -139,8 +139,11 @@ func (fsm *KeyValueFSM) applyTransaction(entry protocol.RaftLogEntry) (any,error
         for key:=range seen {
             if i,ok:=fsm.intents[key];ok&&i.Owner==req.TxnID {
                 delete(fsm.intents,key)
-                fsm.decisions[replicatedDecisionKey{key,req.TxnID}]=ReplicatedTxnDecision{State:"rolledback"}
             }
+            // An admitted rollback is terminal for this owner/key even
+            // before prepare arrives. Preserve other owners' locks while
+            // fencing delayed prepares and commit attempts of this owner.
+            fsm.decisions[replicatedDecisionKey{key,req.TxnID}]=ReplicatedTxnDecision{State:"rolledback"}
         }
         return acceptedTxn()
     }

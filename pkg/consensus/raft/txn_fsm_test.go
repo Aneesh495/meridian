@@ -174,3 +174,40 @@ func TestTypedTransactionProposalRequiresActualDecision(t *testing.T) {
         t.Fatalf("missing state machine returned admission: %+v %v",got,err)
     }
 }
+
+func TestReplicatedRollbackFencesDelayedPrepareAcrossSnapshot(t *testing.T) {
+    path:=filepath.Join(t.TempDir(),"rollback-fence.json")
+    fsm:=NewKeyValueFSM()
+    n:=openDurableFixture(t,path,fsm,&durableWire{},nil)
+    n.startElection()
+    submit:=func(op core.OpType,data []byte,want bool){
+        t.Helper()
+        got,err:=n.ProposeTxnWait(op,data,time.Second)
+        if err!=nil||got.Accepted!=want {t.Fatalf("operation %v: %+v %v, want %v",op,got,err,want)}
+    }
+    prepare,commit,rollback:=txnCommands("late","key","never")
+    other,otherCommit,_:=txnCommands("other","key","preserved")
+    submit(core.OpTxnPrepare,other,true)
+    submit(core.OpTxnRollback,rollback,true)
+    decision,err:=n.QueryTxnDecision([]byte("key"),"late",time.Second)
+    if err!=nil||decision.State!="rolledback"||!decision.CommitTS.IsZero(){
+        t.Fatalf("admitted early rollback must be terminal: %+v %v",decision,err)
+    }
+    decision,err=n.QueryTxnDecision([]byte("key"),"other",time.Second)
+    if err!=nil||decision.State!="prepared"{t.Fatalf("foreign intent changed: %+v %v",decision,err)}
+    submit(core.OpTxnPrepare,prepare,false)
+    submit(core.OpTxnCommit,commit,false)
+    submit(core.OpTxnRollback,rollback,true)
+    if err=n.TakeSnapshot();err!=nil{t.Fatal(err)}
+    n.Stop()
+    fsm=NewKeyValueFSM()
+    n=openDurableFixture(t,path,fsm,&durableWire{},nil)
+    defer n.Stop()
+    n.startElection()
+    decision,err=n.QueryTxnDecision([]byte("key"),"late",time.Second)
+    if err!=nil||decision.State!="rolledback"{t.Fatalf("rollback fence lost after snapshot: %+v %v",decision,err)}
+    submit(core.OpTxnPrepare,prepare,false)
+    submit(core.OpTxnCommit,commit,false)
+    submit(core.OpTxnCommit,otherCommit,true)
+    if value,ok:=fsm.Get("key");!ok||string(value)!="preserved"{t.Fatalf("foreign value lost: %q",value)}
+}
