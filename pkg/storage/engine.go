@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +99,7 @@ func Open(opts Options) (*Engine, error) {
 // in the enclosing WAL header; the owner is checked before every resolution.
 type txnRecord struct {
 	Version  int           `json:"version"`
+	Kind     core.OpType   `json:"kind"`
 	Key      []byte        `json:"key"`
 	TxnID    core.TxnID    `json:"txn_id"`
 	Lock     *mvcc.Lock    `json:"lock,omitempty"`
@@ -108,6 +110,17 @@ func validIntent(lock *mvcc.Lock) bool {
 	return lock != nil && lock.TxnID != "" && (lock.Op == core.OpPut || lock.Op == core.OpDelete)
 }
 
+func decodeStoragePayload(payload []byte, dst any, required ...string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil { return err }
+	for _, field := range required {
+		if _, ok := fields[field]; !ok { return fmt.Errorf("missing WAL field %q", field) }
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst)
+}
+
 func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
 	switch rec.Type {
 	case core.OpPut, core.OpDelete:
@@ -116,14 +129,16 @@ func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
 			Value []byte `json:"v"`
 			TS hlc.Timestamp `json:"t"`
 		}
-		if err := json.Unmarshal(rec.Payload, &item); err != nil { return err }
+		required := []string{"k", "t"}
+		if rec.Type == core.OpPut { required = append(required, "v") }
+		if err := decodeStoragePayload(rec.Payload, &item, required...); err != nil { return err }
 		if item == nil { return fmt.Errorf("null committed WAL record") }
 		if rec.Type == core.OpPut { return engine.Put(item.Key, item.Value, item.TS) }
 		return engine.Delete(item.Key, item.TS)
 	case core.OpTxnPrepare, core.OpTxnCommit, core.OpTxnRollback:
 		var item *txnRecord
-		if err := json.Unmarshal(rec.Payload, &item); err != nil { return err }
-		if item == nil || item.Version != 1 || item.TxnID == "" {
+		if err := decodeStoragePayload(rec.Payload, &item, "version", "kind", "key", "txn_id", "commit_ts"); err != nil { return err }
+		if item == nil || item.Version != 1 || item.Kind != rec.Type || item.TxnID == "" {
 			return fmt.Errorf("invalid versioned transaction WAL record")
 		}
 		if rec.Type == core.OpTxnPrepare {
@@ -145,6 +160,7 @@ func replayStorageRecord(engine *mvcc.Engine, rec wal.Record) error {
 
 func (e *Engine) appendTxnRecord(op core.OpType, item txnRecord) error {
 	item.Version = 1
+	item.Kind = op
 	payload, err := json.Marshal(item)
 	if err != nil { return err }
 	index := e.lastIndex + 1

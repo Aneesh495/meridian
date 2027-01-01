@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
@@ -139,5 +140,28 @@ func TestStorageRejectsMalformedVersionedIntentRecord(t *testing.T) {
 	if err == nil {
 		engine.Close()
 		t.Fatal("malformed versioned intent was silently discarded")
+	}
+}
+
+
+func TestStorageRejectsMismatchedWALTransitionKind(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DataDir: dir, MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite}
+	engine, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	lock := &mvcc.Lock{TxnID: "owner", Primary: []byte("k"), StartTS: hlc.NewTimestamp(1, 0, 1), Op: core.OpPut}
+	if err := engine.PutLock([]byte("k"), lock); err != nil { t.Fatal(err) }
+	// Simulate a header kind that does not match the checksummed payload.
+	payload, err := json.Marshal(txnRecord{Version: 1, Kind: core.OpTxnCommit, Key: []byte("k"), TxnID: "owner",
+		CommitTS: hlc.NewTimestamp(2, 0, 1)})
+	if err != nil { t.Fatal(err) }
+	if err := engine.walWriter.Append(wal.Record{Type: core.OpTxnRollback, Index: engine.lastIndex+1, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Close(); err != nil { t.Fatal(err) }
+	reopened, err := Open(opts)
+	if err == nil {
+		reopened.Close()
+		t.Fatal("mismatched WAL transition kind was applied")
 	}
 }
