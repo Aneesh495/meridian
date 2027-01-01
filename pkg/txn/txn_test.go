@@ -2,12 +2,15 @@ package txn
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/hlc"
 	"github.com/Aneesh495/meridian/pkg/storage"
 	"github.com/Aneesh495/meridian/pkg/storage/wal"
@@ -163,5 +166,62 @@ func TestTransactionRoutesKeysInCanonicalOrder(t *testing.T) {
 		if !reflect.DeepEqual(lookup.keys, want) {
 			t.Fatalf("noncanonical routing order: got %v want %v", lookup.keys, want)
 		}
+	}
+}
+
+func TestRollbackReportsIncompleteCleanupAndContinuesOtherShards(t *testing.T) {
+	p1, engine1, _ := ownershipFixture(t)
+	p2, engine2, _ := ownershipFixture(t)
+	lookup := &mockStorageLookup{participants: map[string]*Participant{"shard-1": p1, "shard-2": p2}}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	coord := NewCoordinator(clock, lookup, NewWoundWaitEngine())
+	tx := coord.Begin(DefaultOptions)
+	left, right := []byte("acc:100"), []byte("acc:200")
+	tx.Put(left, []byte("left"))
+	tx.Put(right, []byte("right"))
+	prewriteOwner(t, p1, tx.TxnID(), left, core.OpPut, []byte("left"), 10)
+	prewriteOwner(t, p2, tx.TxnID(), right, core.OpPut, []byte("right"), 10)
+	if err := engine1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := tx.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "rollback") || !strings.Contains(err.Error(), core.ErrClosed.Error()) {
+		t.Errorf("incomplete rollback must be reported: %v", err)
+	}
+	if tx.status != core.TxnAborted {
+		t.Errorf("failed cleanup resurrected the aborted transaction: %v", tx.status)
+	}
+	if _, _, err := engine2.Get(right, clock.Now()); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("healthy shard was not cleaned: %v", err)
+	}
+	if err := tx.Rollback(); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Errorf("repeat rollback falsely reported complete cleanup: %v", err)
+	}
+	if err := tx.Commit(); !errors.Is(err, core.ErrTxnNotActive) {
+		t.Errorf("aborted transaction can commit: %v", err)
+	}
+}
+
+func TestPrewriteFailurePreservesRollbackFailure(t *testing.T) {
+	p1, engine1, _ := ownershipFixture(t)
+	p2, engine2, _ := ownershipFixture(t)
+	lookup := &mockStorageLookup{participants: map[string]*Participant{"shard-1": p1, "shard-2": p2}}
+	clock := hlc.NewClock(1, 250*time.Millisecond)
+	coord := NewCoordinator(clock, lookup, NewWoundWaitEngine())
+	tx := coord.Begin(DefaultOptions)
+	tx.Put([]byte("acc:100"), []byte("left"))
+	tx.Put([]byte("acc:200"), []byte("right"))
+	if err := engine2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := tx.Commit()
+	if err == nil || !strings.Contains(err.Error(), "secondary prewrite") || !strings.Contains(err.Error(), "rollback") {
+		t.Errorf("both the original phase and cleanup failure must be preserved: %v", err)
+	}
+	if _, _, err := engine1.Get([]byte("acc:100"), clock.Now()); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("primary intent was not removed: %v", err)
+	}
+	if err := tx.Rollback(); err == nil {
+		t.Error("repeat cleanup falsely reported success")
 	}
 }

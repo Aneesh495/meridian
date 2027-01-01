@@ -106,3 +106,22 @@ Meridian implements Snapshot Isolation (SI):
   * If the primary lock has committed, the reader treats the intent as committed at its commit timestamp.
   * If the primary lock is aborted or missing, the reader ignores the intent.
   * If the transaction is still in-flight, the reader waits or evaluates Wound-Wait rules.
+
+### Incomplete local rollback receipts
+
+Closing or failing a participant's storage engine can make intent removal fail.
+The coordinator attempts every known mutation in canonical participant/key
+order, preserving failures instead of treating a rejected phase response as
+success. A returned `ErrRollbackIncomplete` indicates that at least one
+participant lookup or cleanup failed. A prewrite failure returns the original
+phase error together with any cleanup failure. The transaction handle remains
+aborted and repeated rollback calls report the same unresolved result; it does
+not certify that a failed participant has recovered. Successful cleanup of
+healthy shards is independent of the failed shard.
+
+The local integration regression prewrites real intents, closes one storage
+engine, verifies another remains reachable and its intent is removed, and
+checks that a secondary prewrite failure preserves both errors. This is a
+local 2PC cleanup receipt, not a durable distributed abort decision or proof
+of recovery after an ambiguous primary commit. Durable decision logging and
+secondary resolution after commit are separate concerns.

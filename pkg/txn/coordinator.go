@@ -13,7 +13,8 @@ import (
 )
 
 var (
-	ErrTxnRolledBack = errors.New("meridian/txn: transaction rolled back")
+	ErrTxnRolledBack      = errors.New("meridian/txn: transaction rolled back")
+	ErrRollbackIncomplete = errors.New("meridian/txn: rollback cleanup incomplete")
 )
 
 // StorageLookup allows coordinator to resolve shard engines directly or via network.
@@ -92,6 +93,7 @@ type Transaction struct {
 	writes    map[string]Mutation
 	reads     map[string][]byte
 	status    core.TxnStatus
+	abortErr  error
 }
 
 // TxnID returns the unique transaction identifier.
@@ -223,12 +225,12 @@ func (tx *Transaction) Commit() error {
 
 	resp, err := primaryPart.HandlePrewrite(prewriteReq)
 	if err != nil || resp == nil || !resp.Success {
-		_ = tx.rollbackLocked(mutationsByPart)
+		cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
 		detail := ""
 		if resp != nil {
 			detail = resp.Error
 		}
-		return phaseFailure("primary prewrite", err, resp != nil, detail)
+		return errors.Join(phaseFailure("primary prewrite", err, resp != nil, detail), cleanupErr)
 	}
 
 	// Prewrite secondaries
@@ -247,12 +249,12 @@ func (tx *Transaction) Commit() error {
 		}
 		resp, err := part.HandlePrewrite(secReq)
 		if err != nil || resp == nil || !resp.Success {
-			_ = tx.rollbackLocked(mutationsByPart)
+			cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
 			detail := ""
 			if resp != nil {
 				detail = resp.Error
 			}
-			return phaseFailure("secondary prewrite", err, resp != nil, detail)
+			return errors.Join(phaseFailure("secondary prewrite", err, resp != nil, detail), cleanupErr)
 		}
 	}
 
@@ -267,12 +269,12 @@ func (tx *Transaction) Commit() error {
 
 	commitResp, err := primaryPart.HandleCommit(commitReq)
 	if err != nil || commitResp == nil || !commitResp.Success {
-		_ = tx.rollbackLocked(mutationsByPart)
+		cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
 		detail := ""
 		if commitResp != nil {
 			detail = commitResp.Error
 		}
-		return phaseFailure("primary commit", err, commitResp != nil, detail)
+		return errors.Join(phaseFailure("primary commit", err, commitResp != nil, detail), cleanupErr)
 	}
 
 	// Primary committed! Transaction is now officially committed.
@@ -300,40 +302,69 @@ func (tx *Transaction) Commit() error {
 	return nil
 }
 
-// Rollback aborts the transaction and releases all held locks.
+// Rollback aborts the transaction and attempts to release all known locks.
+// A prior incomplete cleanup remains observable; this handle cannot certify
+// later recovery without re-establishing participant ownership.
 func (tx *Transaction) Rollback() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 
+	if tx.status == core.TxnAborted {
+		return tx.abortErr
+	}
 	if tx.status != core.TxnActive {
 		return nil
 	}
 
 	mutationsByPart := make(map[*Participant][]Mutation)
+	var orderedParts []*Participant
 	var routeErr error
-	for _, mut := range tx.writes {
+	for _, key := range tx.orderedWriteKeys() {
+		mut := tx.writes[key]
 		part, err := tx.coord.resolveParticipant(mut.Key)
 		if err != nil {
 			routeErr = errors.Join(routeErr, err)
 			continue
 		}
+		if _, exists := mutationsByPart[part]; !exists {
+			orderedParts = append(orderedParts, part)
+		}
 		mutationsByPart[part] = append(mutationsByPart[part], mut)
 	}
 
-	return errors.Join(routeErr, tx.rollbackLocked(mutationsByPart))
+	cleanupErr := tx.rollbackLocked(mutationsByPart, orderedParts)
+	if routeErr != nil {
+		cleanupErr = errors.Join(ErrRollbackIncomplete, routeErr, cleanupErr)
+	}
+	tx.abortErr = cleanupErr
+	return cleanupErr
 }
 
-func (tx *Transaction) rollbackLocked(mutationsByPart map[*Participant][]Mutation) error {
+func (tx *Transaction) rollbackLocked(mutationsByPart map[*Participant][]Mutation, orderedParts []*Participant) error {
 	tx.status = core.TxnAborted
-	for part, muts := range mutationsByPart {
+	var cleanupErr error
+	for _, part := range orderedParts {
+		muts := mutationsByPart[part]
 		keys := make([][]byte, len(muts))
-		for i, m := range muts {
-			keys[i] = m.Key
+		for i, mut := range muts {
+			keys[i] = mut.Key
 		}
-		_, _ = part.HandleRollback(&protocol.RollbackRequest{
+		resp, err := part.HandleRollback(&protocol.RollbackRequest{
 			TxnID: tx.txnID,
 			Keys:  keys,
 		})
+		if err != nil || resp == nil || !resp.Success {
+			detail := ""
+			if resp != nil {
+				detail = resp.Error
+			}
+			cleanupErr = errors.Join(cleanupErr,
+				phaseFailure(fmt.Sprintf("rollback shard %v", part.shardID), err, resp != nil, detail))
+		}
 	}
-	return nil
+	if cleanupErr != nil {
+		cleanupErr = errors.Join(ErrRollbackIncomplete, cleanupErr)
+	}
+	tx.abortErr = cleanupErr
+	return cleanupErr
 }
