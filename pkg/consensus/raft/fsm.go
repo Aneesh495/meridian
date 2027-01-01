@@ -11,6 +11,7 @@ import (
 
 // StateMachine defines the deterministic application state engine.
 type StateMachine interface {
+	// Apply returns an owned result that must not alias mutable FSM state.
 	Apply(entry protocol.RaftLogEntry) (any, error)
 	Snapshot() ([]byte, error)
 	Restore(snapshot []byte) error
@@ -51,7 +52,7 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 		}
 		if _, locked := fsm.intents[cmd.Key]; locked { return false,nil }
 		fsm.data[cmd.Key] = cmd.Value
-		return cmd.Value, nil
+		return append([]byte(nil),cmd.Value...), nil
 
 	case core.OpDelete:
 		var cmd struct {

@@ -5,6 +5,7 @@ import (
     "encoding/json"
     "fmt"
     "sort"
+    "time"
     "unicode/utf8"
 
     "github.com/Aneesh495/meridian/pkg/core"
@@ -15,6 +16,19 @@ import (
 // A successful Raft apply is not necessarily an accepted transaction.
 // Semantic conflicts are deterministic results, not errors that halt replay.
 type ReplicatedTxnResult struct { Accepted bool; Reason string }
+
+// ProposeTxnWait is the typed admission result for a transaction within one
+// Raft group. A deterministic rejection is returned without a consensus error.
+func (r *Node) ProposeTxnWait(op core.OpType,data []byte,timeout time.Duration)(ReplicatedTxnResult,error){
+    if op!=core.OpTxnPrepare&&op!=core.OpTxnCommit&&op!=core.OpTxnRollback{
+        return ReplicatedTxnResult{},fmt.Errorf("not a replicated transaction operation: %v",op)
+    }
+    value,err:=r.ProposeWaitResult(op,data,timeout)
+    if err!=nil{return ReplicatedTxnResult{},err}
+    result,ok:=value.(ReplicatedTxnResult)
+    if !ok{return ReplicatedTxnResult{},fmt.Errorf("transaction apply returned no typed decision: %T",value)}
+    return result,nil
+}
 
 type ReplicatedTxnDecision struct {
     State string `json:"state"`

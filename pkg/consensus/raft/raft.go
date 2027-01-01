@@ -16,6 +16,9 @@ var (
 	ErrNodeStopped = errors.New("meridian/raft: node stopped")
 )
 
+// The response belongs to one exact log proposal, not the applied frontier.
+type proposalOutcome struct { value any; err error }
+
 // Node represents an active participant in a Raft consensus cluster.
 type Node struct {
 	mu               sync.RWMutex
@@ -32,7 +35,7 @@ type Node struct {
 	isPreVote        bool
 	electionDeadline time.Time
 	leaseExpires     time.Time
-	proposeWaiters   map[core.Index]chan error
+	proposeWaiters   map[core.Index]chan proposalOutcome
 	snapshotData     []byte
 	snapshotIndex    core.Index
 	snapshotTerm     core.Term
@@ -73,7 +76,7 @@ func NewNode(cfg Config, fsm StateMachine, transport Transport) *Node {
 		transport:      transport,
 		progress:       make(map[core.NodeID]*Progress),
 		votes:          make(map[core.NodeID]bool),
-		proposeWaiters: make(map[core.Index]chan error),
+		proposeWaiters: make(map[core.Index]chan proposalOutcome),
 		stopChan:       make(chan struct{}),
 	}
 	n.resetElectionDeadline()
@@ -194,7 +197,7 @@ func (r *Node) Propose(op core.OpType, data []byte) (core.Index, error) {
 // proposeLocked registers the optional result before attempting to commit.
 // The caller owns mu; this binds a waiter to this proposal, not a later
 // entry which happens to reuse its index.
-func (r *Node) proposeLocked(op core.OpType, data []byte, wait bool) (core.Index, chan error, error) {
+func (r *Node) proposeLocked(op core.OpType, data []byte, wait bool) (core.Index, chan proposalOutcome, error) {
 	if r.storageErr != nil { return 0, nil, r.storageErr }
 	if r.stopped || r.role != core.RoleLeader { return 0, nil, core.ErrNotLeader }
 	if r.log.LastIndex() == ^core.Index(0) { return 0, nil, errors.New("raft: log index exhausted") }
@@ -206,9 +209,9 @@ func (r *Node) proposeLocked(op core.OpType, data []byte, wait bool) (core.Index
 	r.log.Append(entry)
 	if !r.persistState() { return 0, nil, r.storageErr }
 
-	var waiter chan error
+	var waiter chan proposalOutcome
 	if wait {
-		waiter = make(chan error, 1)
+		waiter = make(chan proposalOutcome, 1)
 		r.proposeWaiters[index] = waiter
 	}
 	r.checkCommitQuorum()
@@ -219,51 +222,60 @@ func (r *Node) proposeLocked(op core.OpType, data []byte, wait bool) (core.Index
 
 // finishProposal delivers exactly one result under mu, without blocking the
 // replication loop even if the waiting client has already timed out.
-func (r *Node) finishProposal(index core.Index, err error) {
+func (r *Node) finishProposal(index core.Index, value any, err error) {
 	if ch, ok := r.proposeWaiters[index]; ok {
-		ch <- err
+		ch <- proposalOutcome{value:value,err:err}
 		delete(r.proposeWaiters, index)
 	}
 }
 
 func (r *Node) finishPending(err error) {
 	for index := range r.proposeWaiters {
-		r.finishProposal(index, err)
+		r.finishProposal(index, nil, err)
 	}
 }
 
-// ProposeWait blocks until this command is committed and applied, fails, or
-// timeout expires. A timeout does not cancel a replicated log entry.
+// ProposeWait is an application barrier. A nil error means the exact entry
+// applied; it does not imply that a business operation was accepted.
 func (r *Node) ProposeWait(op core.OpType, data []byte, timeout time.Duration) error {
+    _, err := r.ProposeWaitResult(op,data,timeout)
+    return err
+}
+
+// ProposeWaitResult returns the state machine's deterministic result for
+// this exact committed and applied entry. A semantic rejection is a result,
+// not a consensus error. A timeout does not cancel the entry; no result is
+// returned for timeout, supersession, storage or application failure.
+func (r *Node) ProposeWaitResult(op core.OpType, data []byte, timeout time.Duration) (any,error) {
 	r.mu.Lock()
 	index, waiter, err := r.proposeLocked(op, data, true)
 	r.mu.Unlock()
-	if err != nil { return err }
+	if err != nil { return nil,err }
 
 	// A synchronous single-node commit wins even with a zero timeout.
 	select {
 	case result := <-waiter:
-		return result
+		return result.value,result.err
 	default:
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case result := <-waiter:
-		return result
+		return result.value,result.err
 	case <-timer.C:
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		// Observe a completed result if application won the lock first.
 		select {
 		case result := <-waiter:
-			return result
+			return result.value,result.err
 		default:
 		}
 		if r.proposeWaiters[index] == waiter {
 			delete(r.proposeWaiters, index)
 		}
-		return ErrProposeTimeout
+		return nil,ErrProposeTimeout
 	}
 }
 

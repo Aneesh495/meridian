@@ -41,10 +41,25 @@ func TestReplicatedTransactionPrepareIsInvisibleAndCommitAppliesOnQuorum(t *test
     for leader.Role()!=core.RoleLeader && time.Now().Before(deadline){time.Sleep(5*time.Millisecond)}
     if leader.Role()!=core.RoleLeader {t.Fatal("fixture leader not elected")}
     prepare,commit,_:=txnCommands("txn-live","shadow","one")
-    if err:=leader.ProposeWait(core.OpTxnPrepare,prepare,2*time.Second);err!=nil {t.Fatal(err)}
+    check:=func(op core.OpType,data []byte,accepted bool){
+        t.Helper()
+        result,err:=leader.ProposeTxnWait(op,data,2*time.Second)
+        if err!=nil||result.Accepted!=accepted||(accepted&&result.Reason!="")||(!accepted&&result.Reason==""){
+            t.Fatalf("exact proposal %v: result=%+v err=%v; want accepted=%v",op,result,err,accepted)
+        }
+    }
+    check(core.OpTxnPrepare,prepare,true)
+    foreign,foreignCommit,_:=txnCommands("txn-foreign","shadow","other")
+    // All commands attain a Raft commit; only the business admission of
+    // the owner is true. A replicated conflict must not fault the group.
+    check(core.OpTxnPrepare,foreign,false)
+    check(core.OpTxnCommit,foreignCommit,false)
+    // The compatibility barrier deliberately returns nil on a rejected
+    // business operation, not an application error.
+    if err:=leader.ProposeWait(core.OpTxnCommit,foreignCommit,2*time.Second);err!=nil{t.Fatal(err)}
     for id,fsm:=range fsms {if _,ok:=fsm.Get("shadow");ok {t.Errorf("node %d published prepare",id)}}
-    if err:=leader.ProposeWait(core.OpTxnCommit,commit,2*time.Second);err!=nil {t.Fatal(err)}
-    if err:=leader.ProposeWait(core.OpTxnCommit,commit,2*time.Second);err!=nil {t.Fatal(err)}
+    check(core.OpTxnCommit,commit,true)
+    check(core.OpTxnCommit,commit,true)
     deadline=time.Now().Add(2*time.Second)
     for time.Now().Before(deadline) {
         all:=true
@@ -138,4 +153,24 @@ func TestReplicatedTransactionRejectsTruncatedAndOversizedCounts(t *testing.T) {
     ts:=hlc.NewTimestamp(20,0,1);var stamp [hlc.BinarySize]byte;ts.Encode(stamp[:]);buf.WriteRaw(stamp[:])
     buf.WriteUvarint(^uint64(0))
     if _,err:=fsm.Apply(protocol.RaftLogEntry{Type:core.OpTxnCommit,Data:buf.Bytes()});err==nil{t.Fatal("oversized key count accepted")}
+}
+
+func TestTypedTransactionProposalRequiresActualDecision(t *testing.T) {
+    n:=NewNode(DefaultConfig(1,nil),NewKeyValueFSM(),NewMemoryTransport())
+    n.startElection()
+    before:=n.log.LastIndex()
+    if outcome,err:=n.ProposeTxnWait(core.OpPut,entryData(t,"not","txn"),0);outcome.Accepted||err==nil{
+        t.Fatalf("nontransaction operation admitted: %+v %v",outcome,err)
+    }
+    if n.log.LastIndex()!=before{t.Fatal("nontransaction operation was appended")}
+    prepare,_,_:=txnCommands("owner","key","value")
+    if got,err:=n.ProposeTxnWait(core.OpTxnPrepare,prepare,0);err!=nil||!got.Accepted{t.Fatal(got,err)}
+    if got,err:=n.ProposeTxnWait(core.OpTxnPrepare,[]byte("invalid"),time.Second);err==nil||got.Accepted{
+        t.Fatalf("malformed apply returned admission: %+v %v",got,err)
+    }
+    noFSM:=NewNode(DefaultConfig(1,nil),nil,NewMemoryTransport())
+    noFSM.startElection()
+    if got,err:=noFSM.ProposeTxnWait(core.OpTxnPrepare,prepare,0);err==nil||got.Accepted{
+        t.Fatalf("missing state machine returned admission: %+v %v",got,err)
+    }
 }
