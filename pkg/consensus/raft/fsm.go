@@ -42,6 +42,8 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 	switch entry.Type {
 	case core.OpTxnPrepare, core.OpTxnCommit, core.OpTxnRollback:
 		return fsm.applyTransaction(entry)
+	case core.OpTxnDecision:
+		return fsm.applyTxnDecisionQuery(entry)
 	case core.OpPut:
 		var cmd struct {
 			Key   string `json:"k"`

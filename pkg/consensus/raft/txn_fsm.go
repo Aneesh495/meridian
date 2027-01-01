@@ -64,6 +64,10 @@ func rejectedTxn(reason string) (any,error) { return ReplicatedTxnResult{Reason:
 // A caller must first establish a committed/applied Raft barrier.
 func (fsm *KeyValueFSM) QueryTxnDecision(key []byte, owner core.TxnID) ReplicatedTxnDecision {
     fsm.mu.RLock();defer fsm.mu.RUnlock()
+    return fsm.queryTxnDecisionLocked(key,owner)
+}
+
+func (fsm *KeyValueFSM) queryTxnDecisionLocked(key []byte,owner core.TxnID) ReplicatedTxnDecision {
     if decision,ok:=fsm.decisions[replicatedDecisionKey{string(key),owner}];ok {return decision}
     if intent,ok:=fsm.intents[string(key)];ok && intent.Owner==owner {return ReplicatedTxnDecision{State:"prepared"}}
     return ReplicatedTxnDecision{State:"absent"}
@@ -206,4 +210,32 @@ func (fsm *KeyValueFSM) restoreTransactions(payload []byte) error {
     }
     fsm.data,fsm.intents,fsm.decisions=values,intents,decisions
     return nil
+}
+
+// A decision query is a read-only log operation. The exact application
+// result (not an arbitrary later local snapshot) belongs to this proposal.
+type txnDecisionQuery struct {
+    Key []byte `json:"key"`
+    Owner core.TxnID `json:"owner"`
+}
+
+func (r *Node) QueryTxnDecision(key []byte, owner core.TxnID, timeout time.Duration)(ReplicatedTxnDecision,error){
+    if len(key)==0||!validOwner(owner){return ReplicatedTxnDecision{},fmt.Errorf("invalid transaction decision query")}
+    data,err:=json.Marshal(txnDecisionQuery{bytes.Clone(key),owner})
+    if err!=nil{return ReplicatedTxnDecision{},err}
+    value,err:=r.ProposeWaitResult(core.OpTxnDecision,data,timeout)
+    if err!=nil{return ReplicatedTxnDecision{},err}
+    decision,ok:=value.(ReplicatedTxnDecision)
+    if !ok{return ReplicatedTxnDecision{},fmt.Errorf("transaction query returned no typed decision: %T",value)}
+    return decision,nil
+}
+
+func (fsm *KeyValueFSM) applyTxnDecisionQuery(entry protocol.RaftLogEntry)(any,error){
+    var query txnDecisionQuery
+    if err:=json.Unmarshal(entry.Data,&query);err!=nil{return nil,err}
+    canonical,err:=json.Marshal(query)
+    if err!=nil||!bytes.Equal(canonical,entry.Data)||len(query.Key)==0||!validOwner(query.Owner){
+        return nil,fmt.Errorf("invalid canonical transaction decision query")
+    }
+    return fsm.queryTxnDecisionLocked(query.Key,query.Owner),nil
 }
