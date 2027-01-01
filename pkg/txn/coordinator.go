@@ -15,6 +15,9 @@ import (
 var (
 	ErrTxnRolledBack      = errors.New("meridian/txn: transaction rolled back")
 	ErrRollbackIncomplete = errors.New("meridian/txn: rollback cleanup incomplete")
+	// ErrCommitIncomplete means the primary decision committed but one or
+	// more secondary resolutions failed. It is not an aborted transaction.
+	ErrCommitIncomplete = errors.New("meridian/txn: primary committed; secondary resolution incomplete")
 )
 
 // StorageLookup allows coordinator to resolve shard engines directly or via network.
@@ -94,6 +97,7 @@ type Transaction struct {
 	reads     map[string][]byte
 	status    core.TxnStatus
 	abortErr  error
+	commitErr error
 }
 
 // TxnID returns the unique transaction identifier.
@@ -175,6 +179,9 @@ func (tx *Transaction) Commit() error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 
+	if tx.status == core.TxnCommitted && tx.commitErr != nil {
+		return tx.commitErr
+	}
 	if tx.status != core.TxnActive {
 		return core.ErrTxnNotActive
 	}
@@ -280,7 +287,9 @@ func (tx *Transaction) Commit() error {
 	// Primary committed! Transaction is now officially committed.
 	tx.status = core.TxnCommitted
 
-	// Asynchronously or sequentially commit all secondaries
+	// Resolve every secondary even if an earlier participant failed.
+	// Once the primary commits, rollback is no longer a valid recovery.
+	var secondaryErr error
 	for _, part := range orderedParts {
 		muts := mutationsByPart[part]
 		var secKeys [][]byte
@@ -295,11 +304,22 @@ func (tx *Transaction) Commit() error {
 				CommitTS: tx.commitTS,
 				Keys:     secKeys,
 			}
-			_, _ = part.HandleCommit(secCommitReq)
+			resp, err := part.HandleCommit(secCommitReq)
+			if err != nil || resp == nil || !resp.Success {
+				detail := ""
+				if resp != nil {
+					detail = resp.Error
+				}
+				secondaryErr = errors.Join(secondaryErr,
+					phaseFailure(fmt.Sprintf("secondary commit shard %v", part.shardID), err, resp != nil, detail))
+			}
 		}
 	}
 
-	return nil
+	if secondaryErr != nil {
+		tx.commitErr = errors.Join(ErrCommitIncomplete, secondaryErr)
+	}
+	return tx.commitErr
 }
 
 // Rollback aborts the transaction and attempts to release all known locks.
@@ -311,6 +331,9 @@ func (tx *Transaction) Rollback() error {
 
 	if tx.status == core.TxnAborted {
 		return tx.abortErr
+	}
+	if tx.status == core.TxnCommitted && tx.commitErr != nil {
+		return tx.commitErr // committed decision cannot be rolled back
 	}
 	if tx.status != core.TxnActive {
 		return nil

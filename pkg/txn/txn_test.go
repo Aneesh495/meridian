@@ -262,11 +262,17 @@ func TestCommitReportsFailedSecondaryAndContinuesHealthyParticipants(t *testing.
 	tx.Put([]byte("b"), bytes.Repeat([]byte("b"), 128))
 	tx.Put([]byte("c"), []byte("healthy"))
 	err = tx.Commit()
-	if err == nil || !strings.Contains(err.Error(), "secondary") {
+	if !errors.Is(err, ErrCommitIncomplete) || !strings.Contains(err.Error(), "shard 2") {
 		t.Errorf("primary committed but secondary failure was hidden: %v", err)
 	}
 	if tx.status != core.TxnCommitted {
 		t.Errorf("primary decision must remain committed, got %v", tx.status)
+	}
+	if err := tx.Commit(); !errors.Is(err, ErrCommitIncomplete) {
+		t.Errorf("repeat commit hid the original incomplete result: %v", err)
+	}
+	if err := tx.Rollback(); !errors.Is(err, ErrCommitIncomplete) {
+		t.Errorf("rollback did not report the irrevocable primary decision: %v", err)
 	}
 	if value, _, err := e1.Get([]byte("a"), clock.Now()); err != nil || string(value) != "primary" {
 		t.Errorf("primary state missing: %q %v", value, err)
