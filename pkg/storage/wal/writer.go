@@ -155,18 +155,20 @@ func (w *Writer) rollSegmentLocked() error {
 	if err := w.currSegment.Sync(); err != nil {
 		return err
 	}
-	if err := w.currSegment.Close(); err != nil {
-		return err
-	}
-
-	nextID := w.currSegment.id + 1
+	// Do not close the only usable handle until the successor exists.
+	// A failed exclusive create leaves the synced prefix and handle intact.
+	old := w.currSegment
+	nextID := old.id + 1
 	newSeg, err := CreateSegment(w.dir, nextID)
 	if err != nil {
 		return err
 	}
 
+	// The previous segment is already synced. Install the new handle even
+	// if closing the old descriptor reports an error; no record was appended
+	// by this rollover, and the next call can use the successor.
 	w.currSegment = newSeg
-	return nil
+	return old.Close()
 }
 
 // Sync flushes data to disk.
