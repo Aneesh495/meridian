@@ -92,3 +92,13 @@ func TestTimeoutAndFireAndForgetDoNotRetainWaiters(t *testing.T) {
 	default: t.Fatal("stopped node left waiter blocked")
 	}
 }
+
+func TestAppliedPutResultDoesNotAliasState(t *testing.T) {
+    fsm:=NewKeyValueFSM()
+    v,err:=fsm.Apply(protocol.RaftLogEntry{Type:core.OpPut,Data:entryData(t,"key","value")})
+    if err!=nil{t.Fatal(err)}
+    result,ok:=v.([]byte);if !ok||string(result)!="value"{t.Fatalf("result=%#v",v)}
+    result[0]='X'
+    stored,ok:=fsm.Get("key")
+    if !ok||string(stored)!="value"{t.Fatalf("caller modified replicated state: %q",stored)}
+}
