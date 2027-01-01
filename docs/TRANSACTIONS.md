@@ -167,9 +167,11 @@ collect historical decisions. Its retained memory grows with the number of
 distinct resolved key/owner pairs in the WAL. A future compaction scheme
 must preserve the original decision or a safe retry-retention contract.
 
-The storage test restarts twice, checks commit/rollback retries and conflicting
+The storage tests exercise restarts, check commit/rollback retries and conflicting
 timestamps, verifies unchanged log index and newer foreign ownership, and
-rejects a deliberately reintroduced terminal owner. The coordinator fixture
+reject a deliberately reintroduced terminal owner. A real closed-WAL write failure
+verifies conservative unknown status and restart reconciliation to the actual
+prepared prefix. The coordinator fixture
 uses a synthetic lost-result seam following a real primary disk commit,
 reopens the primary, reads its exact decision and explicitly resolves the
 other prepared participant using the recovered timestamp. It does not claim

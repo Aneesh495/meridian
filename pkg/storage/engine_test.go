@@ -264,3 +264,37 @@ func TestStorageRejectsTerminalOwnerResurrectionInWAL(t *testing.T) {
 		t.Fatal("terminal owner resurrected from invalid WAL transition")
 	}
 }
+
+
+func TestStorageUnknownLocalResolutionDoesNotClaimTerminalDecision(t *testing.T) {
+	opts := Options{DataDir: t.TempDir(), MaxSegmentSize: 4096, SyncMode: wal.SyncEveryWrite, CacheSizeBytes: 4096}
+	e, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer func() { _ = e.Close() }()
+	key := []byte("unknown")
+	owner := core.TxnID("owner")
+	start := hlc.NewTimestamp(1, 0, 1)
+	commit := hlc.NewTimestamp(2, 0, 1)
+	if err := e.PutLock(key, &mvcc.Lock{TxnID: owner, Primary: key, StartTS: start, Op: core.OpPut}); err != nil { t.Fatal(err) }
+	// Real write to a closed local WAL file fails before a new record.
+	// The writer conservatively reports an unknown outcome; only reopening
+	// the actual log establishes that this particular prepare is unresolved.
+	if err := e.walWriter.Close(); err != nil { t.Fatal(err) }
+	if err := e.CommitOwnedLock(key, owner, commit); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("closed WAL resolution did not preserve uncertainty: %v", err)
+	}
+	if decision, err := e.QueryTxnDecision(key, owner); err != nil || decision.State != TxnDecisionUnknown {
+		t.Fatalf("uncertain result falsely reported terminal: %+v %v", decision, err)
+	}
+	if err := e.RollbackOwnedLock(key, owner); !errors.Is(err, core.ErrWriteOutcomeUnknown) {
+		t.Fatalf("uncertain resolution allowed rollback: %v", err)
+	}
+	_ = e.Close()
+	reopened, err := Open(opts)
+	if err != nil { t.Fatal(err) }
+	defer reopened.Close()
+	if decision, err := reopened.QueryTxnDecision(key, owner); err != nil || decision.State != TxnDecisionPrepared {
+		t.Fatalf("actual retained WAL prefix should resolve to prepared: %+v %v", decision, err)
+	}
+	if err := reopened.CommitOwnedLock(key, owner, commit); err != nil { t.Fatal(err) }
+}
