@@ -205,3 +205,61 @@ func TestRecoveryRepairsOnlyIncompleteFinalRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestWALRolloverCanRetryAfterCreateFailure(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch=%t", batch), func(t *testing.T) {
+			dir := t.TempDir()
+			writer, err := NewWriter(dir, SegmentHeaderSize+RecordHeaderSize+5, SyncEveryWrite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			first := Record{Type: core.OpPut, Term: 1, Index: 1, Payload: []byte("first")}
+			second := Record{Type: core.OpPut, Term: 1, Index: 2, Payload: []byte("other")}
+			if err := writer.Append(first); err != nil {
+				t.Fatal(err)
+			}
+			// A real exclusive-create failure, followed by removing the obstruction.
+			block := filepath.Join(dir, "0000000000000002.wal")
+			if err := os.Mkdir(block, 0700); err != nil {
+				t.Fatal(err)
+			}
+			appendSecond := func() error {
+				if batch {
+					return writer.AppendBatch([]Record{second})
+				}
+				return writer.Append(second)
+			}
+			if err := appendSecond(); err == nil {
+				t.Fatal("expected rollover to fail")
+			}
+			if writer.lastIndex != 1 || writer.currSegment.ID() != 1 {
+				t.Fatal("failed rollover advanced the durable prefix")
+			}
+			if err := os.Remove(block); err != nil {
+				t.Fatal(err)
+			}
+			if err := appendSecond(); err != nil {
+				t.Fatalf("retry after removing obstruction: %v", err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			result, err := Recover(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				for _, s := range result.Segments {
+					_ = s.Close()
+				}
+			}()
+			if len(result.Records) != 2 || result.LastIndex != 2 ||
+				!bytes.Equal(result.Records[0].Payload, first.Payload) ||
+				!bytes.Equal(result.Records[1].Payload, second.Payload) {
+				t.Fatalf("unexpected recovered prefix: %+v", result.Records)
+			}
+		})
+	}
+}
