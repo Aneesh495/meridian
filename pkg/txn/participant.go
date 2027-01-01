@@ -62,15 +62,16 @@ func (p *Participant) HandlePrewrite(req *protocol.PrewriteRequest) (*protocol.P
 
 // HandleCommit processes Phase 2 commit: converts locks to committed MVCC versions.
 func (p *Participant) HandleCommit(req *protocol.CommitRequest) (*protocol.CommitResponse, error) {
-	for _, key := range req.Keys {
+	for index, key := range req.Keys {
 		commit := p.commitStorage
 		if commit == nil {
 			commit = p.storage.CommitOwnedLock
 		}
 		if err := commit(key, req.TxnID, req.CommitTS); err != nil {
 			response := &protocol.CommitResponse{Success: false, Error: err.Error()}
-			if errors.Is(err, core.ErrWriteOutcomeUnknown) {
-				return response, err
+			if index > 0 || errors.Is(err, core.ErrWriteOutcomeUnknown) {
+				response.OutcomeUnknown = true
+				return response, errors.Join(core.ErrWriteOutcomeUnknown, err)
 			}
 			return response, nil
 		}

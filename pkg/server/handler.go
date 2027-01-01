@@ -205,8 +205,11 @@ func (h *Handler) HandleFrame(from core.NodeID, frame *protocol.Frame) (*protoco
 			return nil, err
 		}
 		res, err := h.participant.HandleCommit(req)
-		if err != nil {
+		if err != nil && (res == nil || !res.OutcomeUnknown || !errors.Is(err, core.ErrWriteOutcomeUnknown)) {
 			return nil, err
+		}
+		if res == nil {
+			return nil, core.ErrWriteOutcomeUnknown
 		}
 		respPayload := protocol.EncodeCommitResponse(res)
 		resp := protocol.NewFrame(frame.StreamID, protocol.MsgTxnCommitResp, respPayload)

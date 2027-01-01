@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"fmt"
 	"github.com/Aneesh495/meridian/pkg/core"
 	"github.com/Aneesh495/meridian/pkg/hlc"
 )
@@ -97,6 +98,9 @@ type CommitRequest struct {
 // CommitResponse confirms Phase 2 commit.
 type CommitResponse struct {
 	Success bool
+	// OutcomeUnknown means an append may have succeeded, or a multi-key
+	// request partially committed. A caller must reconcile, not roll back.
+	OutcomeUnknown bool
 	Error   string
 }
 
@@ -560,7 +564,9 @@ func EncodeCommitResponse(resp *CommitResponse) []byte {
 	buf := core.GlobalByteBufferPool.Get()
 	defer core.GlobalByteBufferPool.Put(buf)
 
-	if resp.Success {
+	if resp.OutcomeUnknown {
+		buf.WriteByte(2)
+	} else if resp.Success {
 		buf.WriteByte(1)
 	} else {
 		buf.WriteByte(0)
@@ -583,9 +589,13 @@ func DecodeCommitResponse(data []byte) (*CommitResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s > 2 || r.Remaining() != 0 {
+		return nil, fmt.Errorf("invalid commit response status or trailing bytes")
+	}
 	return &CommitResponse{
 		Success: s == 1,
-		Error:   errMsg,
+		OutcomeUnknown: s == 2,
+		Error: errMsg,
 	}, nil
 }
 
