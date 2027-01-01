@@ -1,6 +1,9 @@
 package multiraft
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -84,6 +87,10 @@ func (c *Coordinator) tickLoop() {
 
 // Propose routes a mutation directly to the responsible shard's Raft group.
 func (c *Coordinator) Propose(key []byte, op core.OpType, data []byte) (core.ShardID, core.Index, error) {
+	if c.router == nil { return 0, 0, core.ErrPartitionUnreachable }
+	// Own the payload before validating and submitting the same bytes.
+	data = bytes.Clone(data)
+	if err := validateMutationKey(key, op, data); err != nil { return 0, 0, err }
 	shardID, err := c.router.Route(key)
 	if err != nil {
 		return 0, 0, err
@@ -115,4 +122,39 @@ func (c *Coordinator) Step(shardID core.ShardID, from core.NodeID, msgType proto
 	}
 
 	return group.Step(from, msgType, payload)
+}
+
+// validateMutationKey uses the same JSON field types and decoding rules as
+// KeyValueFSM.Apply. Routing a different key, even within the same shard,
+// violates the caller's stated operation. Malformed values must not enter
+// the replicated log either, where an apply error can stop replay.
+func validateMutationKey(key []byte, op core.OpType, data []byte) error {
+    var decoded string
+    switch op {
+    case core.OpPut:
+        var cmd struct {
+            Key string `json:"k"`
+            Value []byte `json:"v"`
+        }
+        if err := json.Unmarshal(data, &cmd); err != nil { return err }
+        decoded = cmd.Key
+    case core.OpDelete:
+        var cmd struct { Key string `json:"k"` }
+        if err := json.Unmarshal(data, &cmd); err != nil { return err }
+        decoded = cmd.Key
+    case core.OpCompareAndSwap:
+        var cmd struct {
+            Key string `json:"k"`
+            Expected []byte `json:"e"`
+            Desired []byte `json:"d"`
+        }
+        if err := json.Unmarshal(data, &cmd); err != nil { return err }
+        decoded = cmd.Key
+    default:
+        return nil
+    }
+    if len(key) == 0 || !bytes.Equal(key, []byte(decoded)) {
+        return errors.New("meridian/multiraft: mutation payload key differs from routing key")
+    }
+    return nil
 }
