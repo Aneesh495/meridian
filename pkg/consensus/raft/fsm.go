@@ -20,12 +20,16 @@ type StateMachine interface {
 type KeyValueFSM struct {
 	mu   sync.RWMutex
 	data map[string][]byte
+	intents map[string]replicatedIntent
+	decisions map[replicatedDecisionKey]ReplicatedTxnDecision
 }
 
 // NewKeyValueFSM creates a clean KeyValueFSM.
 func NewKeyValueFSM() *KeyValueFSM {
 	return &KeyValueFSM{
 		data: make(map[string][]byte),
+		intents: make(map[string]replicatedIntent),
+		decisions: make(map[replicatedDecisionKey]ReplicatedTxnDecision),
 	}
 }
 
@@ -35,6 +39,8 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 	defer fsm.mu.Unlock()
 
 	switch entry.Type {
+	case core.OpTxnPrepare, core.OpTxnCommit, core.OpTxnRollback:
+		return fsm.applyTransaction(entry)
 	case core.OpPut:
 		var cmd struct {
 			Key   string `json:"k"`
@@ -43,6 +49,7 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 		if err := json.Unmarshal(entry.Data, &cmd); err != nil {
 			return nil, err
 		}
+		if _, locked := fsm.intents[cmd.Key]; locked { return false,nil }
 		fsm.data[cmd.Key] = cmd.Value
 		return cmd.Value, nil
 
@@ -53,6 +60,7 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 		if err := json.Unmarshal(entry.Data, &cmd); err != nil {
 			return nil, err
 		}
+		if _, locked := fsm.intents[cmd.Key]; locked { return false,nil }
 		delete(fsm.data, cmd.Key)
 		return nil, nil
 
@@ -65,6 +73,7 @@ func (fsm *KeyValueFSM) Apply(entry protocol.RaftLogEntry) (any, error) {
 		if err := json.Unmarshal(entry.Data, &cmd); err != nil {
 			return nil, err
 		}
+		if _, locked := fsm.intents[cmd.Key]; locked { return false,nil }
 		curr, exists := fsm.data[cmd.Key]
 		if (!exists && len(cmd.Expected) == 0) || (exists && bytes.Equal(curr, cmd.Expected)) {
 			fsm.data[cmd.Key] = cmd.Desired
@@ -93,7 +102,8 @@ func (fsm *KeyValueFSM) Get(key string) ([]byte, bool) {
 func (fsm *KeyValueFSM) Snapshot() ([]byte, error) {
 	fsm.mu.RLock()
 	defer fsm.mu.RUnlock()
-	return json.Marshal(fsm.data)
+	if len(fsm.intents)==0 && len(fsm.decisions)==0 { return json.Marshal(fsm.data) }
+	return fsm.snapshotTransactions()
 }
 
 // Restore resets the state from a snapshot byte slice.
@@ -101,10 +111,5 @@ func (fsm *KeyValueFSM) Restore(snapshot []byte) error {
 	fsm.mu.Lock()
 	defer fsm.mu.Unlock()
 
-	var restored map[string][]byte
-	if err := json.Unmarshal(snapshot, &restored); err != nil {
-		return err
-	}
-	fsm.data = restored
-	return nil
+	return fsm.restoreTransactions(snapshot)
 }

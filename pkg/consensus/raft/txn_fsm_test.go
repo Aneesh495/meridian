@@ -84,3 +84,58 @@ func TestReplicatedPreparedIntentSurvivesSnapshotAndRestart(t *testing.T) {
     if got,ok:=fsm.Get("durable");!ok||string(got)!="restored"{t.Errorf("committed decision not replayed: %q",got)}
     if _,ok:=fsm.Get("aborted");ok{t.Error("rolled-back intent resurrected")}
 }
+
+func TestReplicatedTransactionGroupPreflightAndBinarySnapshot(t *testing.T) {
+    fsm:=NewKeyValueFSM()
+    key:=[]byte{0xff,0x00,0x61}
+    second:=[]byte("second")
+    ts:=hlc.NewTimestamp(10,0,1)
+    final:=hlc.NewTimestamp(20,0,1)
+    pre:=&protocol.PrewriteRequest{TxnID:"owner",PrimaryLock:key,StartTS:ts,MinCommitTS:ts,LockTTL:10,
+        Mutations:[]protocol.Mutation{{Op:core.OpPut,Key:key,Value:[]byte("one")},{Op:core.OpPut,Key:second,Value:[]byte("two")}}}
+    apply:=func(kind core.OpType,data []byte,accepted bool) {
+        t.Helper(); v,err:=fsm.Apply(protocol.RaftLogEntry{Type:kind,Data:data})
+        if err!=nil {t.Fatal(err)}
+        result,ok:=v.(ReplicatedTxnResult)
+        if !ok||result.Accepted!=accepted {t.Fatalf("apply %v: %#v",kind,v)}
+    }
+    apply(core.OpTxnPrepare,protocol.EncodePrewriteRequest(pre),true)
+    apply(core.OpTxnPrepare,protocol.EncodePrewriteRequest(pre),true)
+    if got:=fsm.QueryTxnDecision(key,"owner");got.State!="prepared"{t.Fatal(got)}
+    foreign:=*pre;foreign.TxnID="foreign"
+    apply(core.OpTxnPrepare,protocol.EncodePrewriteRequest(&foreign),false)
+    if val,err:=fsm.Apply(protocol.RaftLogEntry{Type:core.OpPut,Data:entryData(t,string(second),"bypass")});err!=nil||val!=false{t.Fatalf("ordinary write bypassed prepared key: %v %v",val,err)}
+    commit:=&protocol.CommitRequest{TxnID:"owner",CommitTS:final,Keys:[][]byte{key,[]byte("missing")}}
+    apply(core.OpTxnCommit,protocol.EncodeCommitRequest(commit),false)
+    if _,ok:=fsm.Get(string(key));ok{t.Fatal("partial commit leaked")}
+    commit.Keys=[][]byte{key,second}
+    apply(core.OpTxnCommit,protocol.EncodeCommitRequest(commit),true)
+    apply(core.OpTxnCommit,protocol.EncodeCommitRequest(commit),true)
+    commit.CommitTS=hlc.NewTimestamp(30,0,1)
+    apply(core.OpTxnCommit,protocol.EncodeCommitRequest(commit),false)
+    apply(core.OpTxnRollback,protocol.EncodeRollbackRequest(&protocol.RollbackRequest{TxnID:"owner",Keys:commit.Keys}),false)
+    apply(core.OpTxnPrepare,protocol.EncodePrewriteRequest(pre),false)
+    snapshot,err:=fsm.Snapshot();if err!=nil{t.Fatal(err)}
+    restored:=NewKeyValueFSM();if err=restored.Restore(snapshot);err!=nil{t.Fatal(err)}
+    for _,k:=range [][]byte{key,second}{
+        d:=restored.QueryTxnDecision(k,"owner")
+        if d.State!="committed"||!d.CommitTS.Equal(final){t.Fatalf("lost exact decision %v",d)}
+    }
+    if got,ok:=restored.Get(string(key));!ok||string(got)!="one"{t.Fatalf("binary key corrupted: %q",got)}
+    if got,ok:=restored.Get(string(second));!ok||string(got)!="two"{t.Fatalf("second key missing: %q",got)}
+    // A legacy snapshot remains readable.
+    if err=restored.Restore([]byte(`{"legacy":"YQ=="}`));err!=nil{t.Fatal(err)}
+    if got,ok:=restored.Get("legacy");!ok||string(got)!="a"{t.Fatal("legacy snapshot lost")}
+}
+
+func TestReplicatedTransactionRejectsTruncatedAndOversizedCounts(t *testing.T) {
+    fsm:=NewKeyValueFSM()
+    prepare,commit,rollback:=txnCommands("owner","key","value")
+    for _,item:=range []struct{op core.OpType;data []byte}{{core.OpTxnPrepare,prepare},{core.OpTxnCommit,commit},{core.OpTxnRollback,rollback}} {
+        if _,err:=fsm.Apply(protocol.RaftLogEntry{Type:item.op,Data:append(append([]byte(nil),item.data...),0)});err==nil{t.Errorf("trailing bytes accepted for %v",item.op)}
+    }
+    buf:=core.NewByteBuffer(40);buf.WriteString("owner")
+    ts:=hlc.NewTimestamp(20,0,1);var stamp [hlc.BinarySize]byte;ts.Encode(stamp[:]);buf.WriteRaw(stamp[:])
+    buf.WriteUvarint(^uint64(0))
+    if _,err:=fsm.Apply(protocol.RaftLogEntry{Type:core.OpTxnCommit,Data:buf.Bytes()});err==nil{t.Fatal("oversized key count accepted")}
+}
