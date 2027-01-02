@@ -1,6 +1,7 @@
 package art
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"testing"
@@ -124,5 +125,65 @@ func TestARTIteratorOrdered(t *testing.T) {
 		if collected[i] != expected[i] {
 			t.Fatalf("order mismatch at %d: %s vs %s", i, collected[i], expected[i])
 		}
+	}
+}
+
+func TestIteratorIncludesInternalTerminalKeysAcrossNodeCapacities(t *testing.T) {
+	for _, count := range []int{3, 8, 32, 80, 256} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			tree := NewTree()
+			tree.Insert(nil, []byte("root"))
+			tree.Insert([]byte("ab"), []byte("prefix"))
+			expected := []string{"", "ab"}
+			for n := count - 1; n >= 0; n-- {
+				key := []byte{'a', 'b', byte(n)}
+				tree.Insert(key, []byte{byte(n)})
+				expected = append(expected, string(key))
+			}
+			sort.Strings(expected)
+			for _, prefix := range [][]byte{nil, []byte("a"), []byte("ab"), []byte{'a','b',0}} {
+				var got []string
+				for it := tree.NewIterator(prefix); it.HasNext(); {
+					row, _ := it.Next()
+					got = append(got, string(row.Key))
+				}
+				var want []string
+				for _, key := range expected {
+					if bytes.HasPrefix([]byte(key), prefix) { want = append(want, key) }
+				}
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Fatalf("prefix %q: got %q, want %q", prefix, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestIteratorOwnsCreationTimeKeysAndValues(t *testing.T) {
+	tree := NewTree()
+	tree.Insert([]byte("a"), []byte("first"))
+	tree.Insert([]byte("b"), []byte("second"))
+	it := tree.NewIterator(nil)
+	tree.Insert([]byte("a"), []byte("updated"))
+	tree.Delete([]byte("b"))
+	tree.Insert([]byte("c"), []byte("third"))
+	row, ok := it.Next()
+	if !ok || string(row.Key) != "a" || string(row.Value) != "first" {
+		t.Fatalf("iterator observed post-creation mutation: %+v", row)
+	}
+	row.Key[0] = 'x'
+	row.Value[0] = 'X'
+	if current, found := tree.Search([]byte("a")); !found || string(current) != "updated" {
+		t.Fatalf("iterator data mutation escaped into tree: %q %v", current, found)
+	}
+	row, ok = it.Next()
+	if !ok || string(row.Key) != "b" || string(row.Value) != "second" || it.HasNext() {
+		t.Fatalf("iterator failed creation-time membership: %+v", row)
+	}
+	fresh := tree.NewIterator(nil)
+	row, _ = fresh.Next()
+	row.Value[0] = 'X'
+	if current, _ := tree.Search([]byte("a")); string(current) != "updated" {
+		t.Fatalf("fresh iterator returned internal value buffer: %q", current)
 	}
 }

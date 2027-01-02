@@ -169,3 +169,25 @@ func TestMVCCMalformedIntentFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotIteratorOwnsPrefixAndPriorVersionIdentity(t *testing.T) {
+	e := NewEngine()
+	key := []byte("prefix-a")
+	_ = e.Put(key, []byte("old"), hlc.NewTimestamp(10, 0, 1))
+	_ = e.Put(key, []byte("new"), hlc.NewTimestamp(20, 0, 1))
+	_ = e.Put([]byte("prefix-b"), []byte("other"), hlc.NewTimestamp(10, 0, 1))
+	prefix := []byte("prefix-")
+	it := e.NewSnapshotIterator(prefix, hlc.NewTimestamp(30, 0, 1))
+	prefix[0] = 'X'
+	if !it.Next() || string(it.Entry().Value) != "new" {
+		t.Fatal("iterator prefix changed after its creation")
+	}
+	it.Entry().Key[0] = 'X'
+	it.Entry().Value[0] = 'X'
+	if !it.Next() || string(it.Entry().Key) != "prefix-b" || it.Next() {
+		t.Fatal("mutating returned entry disturbed distinct-key traversal")
+	}
+	if got, _, err := e.Get(key, hlc.NewTimestamp(30, 0, 1)); err != nil || string(got) != "new" {
+		t.Fatalf("iterator mutated stored record: %q %v", got, err)
+	}
+}
