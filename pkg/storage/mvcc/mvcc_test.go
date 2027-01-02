@@ -225,3 +225,80 @@ func TestPrewriteConflictUsesOnlyExactBinaryUserKey(t *testing.T) {
 		})
 	}
 }
+
+
+func TestVisibleVersionsUseTimestampOrderAndExactBinaryKeys(t *testing.T) {
+	type version struct {
+		key []byte
+		ts hlc.Timestamp
+		value string
+		deleted bool
+	}
+	key := []byte("binary")
+	foreign := append(EncodeVersionKey(key, hlc.NewTimestamp(20, 0, 1), false), 'z')
+	tie := []byte("tie")
+	signed := []byte("signed")
+	empty := []byte{}
+	rows := []version{
+		{key, hlc.NewTimestamp(10,0,1), "old", false},
+		{key, hlc.NewTimestamp(30,0,1), "", true},
+		{foreign, hlc.NewTimestamp(15,0,1), "foreign", false},
+		{tie, hlc.NewTimestamp(25,1,1), "node1", false},
+		{tie, hlc.NewTimestamp(25,1,9), "node9", false},
+		{signed, hlc.NewTimestamp(-2,0,1), "negative", false},
+		{signed, hlc.NewTimestamp(1,0,1), "positive", false},
+		{empty, hlc.NewTimestamp(10,0,1), "empty-old", false},
+		{empty, hlc.NewTimestamp(15,0,1), "empty-new", false},
+	}
+	e := NewEngine()
+	for _, v := range rows {
+		if v.deleted {
+			if err := e.Delete(v.key, v.ts); err != nil { t.Fatal(err) }
+		} else if err := e.Put(v.key, []byte(v.value), v.ts); err != nil { t.Fatal(err) }
+	}
+	// Independent literal ordering of the timestamp tuple, not ART order.
+	newer := func(a, b hlc.Timestamp) bool {
+		if a.WallTime != b.WallTime { return a.WallTime > b.WallTime }
+		if a.Logical != b.Logical { return a.Logical > b.Logical }
+		return a.NodeID > b.NodeID
+	}
+	check := func(label string, at hlc.Timestamp) {
+		t.Helper()
+		expected := map[string]version{}
+		for _, v := range rows {
+			old, found := expected[string(v.key)]
+			if !newer(v.ts,at) && (!found || newer(v.ts,old.ts)) {
+				expected[string(v.key)] = v
+			}
+		}
+		for _, k := range [][]byte{key, foreign, tie, signed, empty} {
+			v, found := expected[string(k)]
+			got, ts, err := e.Get(k,at)
+			if !found || v.deleted {
+				if !errors.Is(err,core.ErrNotFound) { t.Errorf("%s: key %x expected absent, got %q %v", label,k,got,err) }
+			} else if err != nil || string(got)!=v.value || !ts.Equal(v.ts) {
+				t.Errorf("%s: key %x expected %q at %v; got %q at %v (%v)", label,k,v.value,v.ts,got,ts,err)
+			}
+		}
+		it:=e.NewSnapshotIterator(nil,at)
+		seen:=map[string]bool{}
+		var prior []byte
+		for it.Next() {
+			entry:=it.Entry()
+			k:=string(entry.Key)
+			want,found:=expected[k]
+			if seen[k] || !found || want.deleted || string(entry.Value)!=want.value || !entry.Timestamp.Equal(want.ts) {
+				t.Errorf("%s: incorrect/duplicate snapshot entry key=%x value=%q ts=%v",label,entry.Key,entry.Value,entry.Timestamp)
+			}
+			if len(seen)>0 && bytes.Compare(prior,entry.Key)>=0 { t.Errorf("%s: snapshot keys are not strictly ordered",label) }
+			seen[k]=true
+			prior=bytes.Clone(entry.Key)
+		}
+		for k,v:=range expected { if !v.deleted && !seen[k] { t.Errorf("%s: missing visible key %x", label,[]byte(k)) } }
+	}
+	check("before vacuum / tie",hlc.NewTimestamp(25,1,9))
+	check("before vacuum / deleted",hlc.NewTimestamp(40,0,1))
+	if _,err:=e.Vacuum(hlc.NewTimestamp(40,0,1));err!=nil { t.Fatal(err) }
+	check("after vacuum",hlc.NewTimestamp(40,0,1))
+	check("later",hlc.NewTimestamp(50,0,1))
+}
