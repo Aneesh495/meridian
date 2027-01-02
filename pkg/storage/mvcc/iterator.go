@@ -2,9 +2,9 @@ package mvcc
 
 import (
 	"bytes"
+	"sort"
 
 	"github.com/Aneesh495/meridian/pkg/hlc"
-	"github.com/Aneesh495/meridian/pkg/storage/art"
 )
 
 // Entry represents a visible key-value snapshot record.
@@ -14,15 +14,25 @@ type Entry struct {
 	Timestamp hlc.Timestamp
 }
 
-// SnapshotIterator scans user keys with a given prefix, returning the latest version visible at readTS.
+// visibleVersion is selected using decoded timestamp order, not raw bytes.
+// A tombstone wins if both tags exist at the same full timestamp.
+type visibleVersion struct {
+	timestamp hlc.Timestamp
+	tombstone bool
+	value     []byte
+	encoded   []byte
+}
+
+func versionAfter(ts hlc.Timestamp, tombstone bool, prior visibleVersion) bool {
+	return prior.timestamp.Less(ts) || (prior.timestamp.Equal(ts) && tombstone && !prior.tombstone)
+}
+
+// SnapshotIterator scans keys with a given prefix as visible at readTS.
+// Materialize one selected version per exact key from the detached ART snapshot.
 type SnapshotIterator struct {
-	engine     *Engine
-	readTS     hlc.Timestamp
-	prefix     []byte
-	artIter    *art.Iterator
-	lastSeen   []byte
-	current    *Entry
-	isExhausted bool
+	entries []Entry
+	next int
+	current *Entry
 }
 
 // NewSnapshotIterator creates an iterator over keys with prefix as visible at readTS.
@@ -30,69 +40,42 @@ func (e *Engine) NewSnapshotIterator(prefix []byte, readTS hlc.Timestamp) *Snaps
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	return &SnapshotIterator{
-		engine:  e,
-		readTS:  readTS,
-		prefix:  bytes.Clone(prefix),
-		artIter: e.tree.NewIterator(prefix),
+	raw := e.tree.NewIterator(prefix)
+	visible := make(map[string]visibleVersion)
+	for raw.HasNext() {
+		leaf, ok := raw.Next()
+		if !ok {
+			break
+		}
+		userKey, ts, isTombstone, err := DecodeVersionKey(leaf.Key)
+		if err != nil || !bytes.HasPrefix(userKey,prefix) || readTS.Less(ts) {
+			continue
+		}
+		key := string(userKey)
+		if prior, found := visible[key]; !found || versionAfter(ts,isTombstone,prior) {
+			visible[key] = visibleVersion{timestamp:ts,tombstone:isTombstone,value:leaf.Value}
+		}
 	}
+	entries := make([]Entry,0,len(visible))
+	for key,v := range visible {
+		if !v.tombstone {
+			entries=append(entries,Entry{Key:[]byte(key),Value:v.value,Timestamp:v.timestamp})
+		}
+	}
+	sort.Slice(entries,func(i,j int) bool { return bytes.Compare(entries[i].Key,entries[j].Key)<0 })
+	return &SnapshotIterator{entries:entries}
 }
 
 // Next advances the iterator to the next distinct visible user key.
 func (it *SnapshotIterator) Next() bool {
-	if it.isExhausted {
+	if it.next >= len(it.entries) {
+		it.current=nil
 		return false
 	}
-
-	for it.artIter.HasNext() {
-		leaf, ok := it.artIter.Next()
-		if !ok {
-			break
-		}
-
-		// Skip locks
-		if len(leaf.Key) > 0 && leaf.Key[len(leaf.Key)-1] == byte(TagLock) {
-			continue
-		}
-
-		userKey, ts, isTombstone, err := DecodeVersionKey(leaf.Key)
-		if err != nil {
-			continue
-		}
-
-		if !bytes.HasPrefix(userKey, it.prefix) {
-			continue
-		}
-
-		// If this is a different version of the user key we already yielded, skip
-		if it.lastSeen != nil && bytes.Equal(userKey, it.lastSeen) {
-			continue
-		}
-
-		// Check if visible at readTS
-		if !it.readTS.Less(ts) {
-			it.lastSeen = bytes.Clone(userKey)
-
-			if isTombstone {
-				// Key was deleted before readTS, proceed to next user key
-				continue
-			}
-
-			it.current = &Entry{
-				Key:       userKey,
-				Value:     leaf.Value,
-				Timestamp: ts,
-			}
-			return true
-		}
-	}
-
-	it.isExhausted = true
-	it.current = nil
-	return false
+	it.current=&it.entries[it.next]
+	it.next++
+	return true
 }
 
 // Entry returns the current entry pointed to by the iterator.
-func (it *SnapshotIterator) Entry() *Entry {
-	return it.current
-}
+func (it *SnapshotIterator) Entry() *Entry { return it.current }

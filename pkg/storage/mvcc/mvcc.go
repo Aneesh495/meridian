@@ -98,6 +98,8 @@ func (e *Engine) Get(userKey []byte, readTS hlc.Timestamp) ([]byte, hlc.Timestam
 	prefix[len(userKey)] = byte(TagVersion)
 
 	it := e.tree.NewIterator(prefix)
+	var best visibleVersion
+	var found bool
 	for it.HasNext() {
 		leaf, ok := it.Next()
 		if !ok {
@@ -109,16 +111,21 @@ func (e *Engine) Get(userKey []byte, readTS hlc.Timestamp) ([]byte, hlc.Timestam
 			continue
 		}
 
-		// Visible if version timestamp <= readTS
-		if !readTS.Less(ts) {
-			if isTombstone {
-				return nil, ts, core.ErrNotFound
-			}
-			return leaf.Value, ts, nil
+		// The stored encoding is not the HLC total order (NodeID and
+		// signed wall time in particular). Compare decoded timestamps.
+		if !readTS.Less(ts) && (!found || versionAfter(ts, isTombstone, best)) {
+			best = visibleVersion{timestamp: ts, tombstone: isTombstone, value: leaf.Value}
+			found = true
 		}
 	}
 
-	return nil, hlc.ZeroTimestamp, core.ErrNotFound
+	if !found {
+		return nil, hlc.ZeroTimestamp, core.ErrNotFound
+	}
+	if best.tombstone {
+		return nil, best.timestamp, core.ErrNotFound
+	}
+	return best.value, best.timestamp, nil
 }
 
 // PutLock registers a write intent lock for userKey.

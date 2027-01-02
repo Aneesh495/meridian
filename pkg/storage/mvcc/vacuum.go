@@ -1,60 +1,30 @@
 package mvcc
 
-import (
-	"bytes"
+import "github.com/Aneesh495/meridian/pkg/hlc"
 
-	"github.com/Aneesh495/meridian/pkg/hlc"
-)
-
-// Vacuum removes obsolete historical versions older than gcWatermark.
-// Returns the number of reclaimed version records.
-func (e *Engine) Vacuum(gcWatermark hlc.Timestamp) (int, error) {
+// Vacuum removes versions strictly older than gcWatermark, retaining the
+// greatest timestamp below it for each exact key (including a tombstone).
+// Every version at or above the watermark is untouched.
+func (e *Engine) Vacuum(gcWatermark hlc.Timestamp) (int,error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	it := e.tree.NewIterator(nil)
+	it:=e.tree.NewIterator(nil)
+	anchors:=make(map[string]visibleVersion)
 	var keysToDelete [][]byte
-
-	var currentUserKey []byte
-	var keptVersionForUserKey bool
-
 	for it.HasNext() {
-		leaf, ok := it.Next()
-		if !ok {
-			break
-		}
-
-		userKey, ts, isTombstone, err := DecodeVersionKey(leaf.Key)
-		if err != nil {
-			continue
-		}
-
-		if !bytes.Equal(userKey, currentUserKey) {
-			currentUserKey = userKey
-			keptVersionForUserKey = false
-		}
-
-		// If version is older than gcWatermark:
-		if ts.Less(gcWatermark) {
-			if keptVersionForUserKey {
-				// We already have a newer version visible at/before watermark, this older one is obsolete
-				keysToDelete = append(keysToDelete, leaf.Key)
-			} else {
-				// Keep the newest version below watermark so reads right at watermark can still see it
-				keptVersionForUserKey = true
-				if isTombstone {
-					// Obsolete tombstone can be pruned
-					keysToDelete = append(keysToDelete, leaf.Key)
-				}
-			}
+		leaf,ok:=it.Next()
+		if !ok { break }
+		key,ts,tombstone,err:=DecodeVersionKey(leaf.Key)
+		if err!=nil || !ts.Less(gcWatermark) { continue }
+		prior,found:=anchors[string(key)]
+		if !found || versionAfter(ts,tombstone,prior) {
+			if found { keysToDelete=append(keysToDelete,prior.encoded) }
+			anchors[string(key)]=visibleVersion{timestamp:ts,tombstone:tombstone,encoded:leaf.Key}
 		} else {
-			// Version is newer than watermark, must be kept
+			keysToDelete=append(keysToDelete,leaf.Key)
 		}
 	}
-
-	for _, k := range keysToDelete {
-		e.tree.Delete(k)
-	}
-
-	return len(keysToDelete), nil
+	for _,key:=range keysToDelete { e.tree.Delete(key) }
+	return len(keysToDelete),nil
 }
