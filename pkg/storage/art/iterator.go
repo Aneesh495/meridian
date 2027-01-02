@@ -18,17 +18,19 @@ func (t *Tree) NewIterator(prefix []byte) *Iterator {
 	defer t.mu.RUnlock()
 
 	var leaves []*Leaf
-	t.collectLeaves(t.root, prefix, 0, &leaves)
+	t.collectLeaves(t.root, prefix, nil, &leaves)
 
 	return &Iterator{
 		tree:    t,
-		prefix:  prefix,
+		prefix:  cloneBytes(prefix),
 		leaves:  leaves,
 		currIdx: 0,
 	}
 }
 
-func (t *Tree) collectLeaves(node Node, prefix []byte, depth int, leaves *[]*Leaf) {
+// collectLeaves carries the reconstructed path so a value held directly
+// on an internal node is visited before any of its longer child keys.
+func (t *Tree) collectLeaves(node Node, prefix, path []byte, leaves *[]*Leaf) {
 	if node == nil {
 		return
 	}
@@ -36,32 +38,42 @@ func (t *Tree) collectLeaves(node Node, prefix []byte, depth int, leaves *[]*Lea
 	if node.Type() == TypeLeaf {
 		leaf := node.(*Leaf)
 		if bytes.HasPrefix(leaf.Key, prefix) {
-			*leaves = append(*leaves, leaf)
+			*leaves = append(*leaves, &Leaf{Key: cloneBytes(leaf.Key), Value: cloneBytes(leaf.Value)})
 		}
 		return
 	}
 
-	// Traversal in sorted order
+	compressed := getNodePrefix(node)
+	path = append(path, compressed.data...)
+	if !bytes.HasPrefix(path, prefix) && !bytes.HasPrefix(prefix, path) {
+		return
+	}
+	if value, present := getNodeValue(node); present && bytes.HasPrefix(path, prefix) {
+		*leaves = append(*leaves, &Leaf{Key: cloneBytes(path), Value: cloneBytes(value)})
+	}
+	visit := func(edge byte, child Node) {
+		t.collectLeaves(child, prefix, append(path, edge), leaves)
+	}
 	switch n := node.(type) {
 	case *Node4:
 		for i := 0; i < int(n.num); i++ {
-			t.collectLeaves(n.children[i], prefix, depth+1, leaves)
+			visit(n.keys[i], n.children[i])
 		}
 	case *Node16:
 		for i := 0; i < int(n.num); i++ {
-			t.collectLeaves(n.children[i], prefix, depth+1, leaves)
+			visit(n.keys[i], n.children[i])
 		}
 	case *Node48:
 		for b := 0; b < 256; b++ {
 			slot := n.childIndex[b]
 			if slot != 0xFF {
-				t.collectLeaves(n.children[slot], prefix, depth+1, leaves)
+				visit(byte(b), n.children[slot])
 			}
 		}
 	case *Node256:
 		for b := 0; b < 256; b++ {
 			if n.children[b] != nil {
-				t.collectLeaves(n.children[b], prefix, depth+1, leaves)
+				visit(byte(b), n.children[b])
 			}
 		}
 	}
