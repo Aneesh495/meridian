@@ -123,17 +123,31 @@ func (fsm *KeyValueFSM) applyTransaction(entry protocol.RaftLogEntry) (any,error
         if !bytes.Equal(protocol.EncodeCommitRequest(req),entry.Data){return nil,fmt.Errorf("noncanonical transaction commit")}
         if !validOwner(req.TxnID)||req.CommitTS.IsZero()||len(req.Keys)==0{return rejectedTxn("invalid commit")}
         seen:=make(map[string]bool,len(req.Keys))
+        var cohort *ReplicatedPrepareIdentity
+        missingIdentity:=false
+        unresolved:=false
+        compatible:=func(p *ReplicatedPrepareIdentity) bool {
+            if p==nil {missingIdentity=true;return true}
+            if cohort==nil {cohort=p;return true}
+            return bytes.Equal(cohort.Primary,p.Primary)&&cohort.StartTS.Equal(p.StartTS)
+        }
         for _,raw:=range req.Keys {
             key:=string(raw)
             if len(raw)==0||seen[key] {return rejectedTxn("invalid or duplicate commit key")}
             seen[key]=true
             if d,ok:=fsm.decisions[replicatedDecisionKey{key,req.TxnID}];ok{
                 if d.State!="committed"||!d.CommitTS.Equal(req.CommitTS){return rejectedTxn("conflicting terminal decision")}
+                if !compatible(d.Prepare){return rejectedTxn("mixed prepare cohort")}
                 continue
             }
             intent,ok:=fsm.intents[key]
             if !ok||intent.Owner!=req.TxnID||req.CommitTS.Less(intent.MinimumTS){return rejectedTxn("missing matching prepare or invalid timestamp")}
+            unresolved=true
+            if !compatible(intent.prepareIdentity()){return rejectedTxn("mixed prepare cohort")}
         }
+        // Legacy terminal rows can confirm their own exact retry, but
+        // cannot authorize publication of another unresolved prepare.
+        if missingIdentity&&unresolved{return rejectedTxn("missing terminal prepare identity")}
         for key:=range seen {
             identity:=replicatedDecisionKey{key,req.TxnID}
             if _,resolved:=fsm.decisions[identity];resolved {continue}
