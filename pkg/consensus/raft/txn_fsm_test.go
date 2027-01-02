@@ -214,7 +214,7 @@ func TestReplicatedRollbackFencesDelayedPrepareAcrossSnapshot(t *testing.T) {
 
 
 func TestReplicatedCommitRejectsMixedPrepareCohorts(t *testing.T) {
-    for _, mode := range []string{"primary","start","terminal-primary","terminal-start","valid"} {
+    for _, mode := range []string{"primary","start","terminal-primary","terminal-start","terminal-unknown","valid"} {
         t.Run(mode,func(t *testing.T){
             fsm:=NewKeyValueFSM()
             owner:=core.TxnID("cohort")
@@ -242,12 +242,19 @@ func TestReplicatedCommitRejectsMixedPrepareCohorts(t *testing.T) {
             }
             prepare(first,first,start,start)
             prepare(second,otherPrimary,otherStart,hlc.NewTimestamp(20,0,1))
-            if mode=="terminal-primary"||mode=="terminal-start" {
+            if mode=="terminal-primary"||mode=="terminal-start"||mode=="terminal-unknown" {
                 if !submit(core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first}})).Accepted {
                     t.Fatal("single-key terminal commit rejected")
                 }
+                if mode=="terminal-unknown" {
+                    k:=replicatedDecisionKey{string(first),owner}
+                    legacy:=fsm.decisions[k];legacy.Prepare=nil;fsm.decisions[k]=legacy
+                }
                 snap,err:=fsm.Snapshot();if err!=nil {t.Fatal(err)}
                 fsm=NewKeyValueFSM();if err=fsm.Restore(snap);err!=nil {t.Fatal(err)}
+                if !submit(core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first}})).Accepted {
+                    t.Fatal("exact legacy terminal retry rejected")
+                }
             }
             req:=&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first,second}}
             result:=submit(core.OpTxnCommit,protocol.EncodeCommitRequest(req))
