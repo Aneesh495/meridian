@@ -33,7 +33,7 @@ func (e *Engine) NewSnapshotIterator(prefix []byte, readTS hlc.Timestamp) *Snaps
 	return &SnapshotIterator{
 		engine:  e,
 		readTS:  readTS,
-		prefix:  prefix,
+		prefix:  bytes.Clone(prefix),
 		artIter: e.tree.NewIterator(prefix),
 	}
 }
@@ -71,7 +71,7 @@ func (it *SnapshotIterator) Next() bool {
 
 		// Check if visible at readTS
 		if !it.readTS.Less(ts) {
-			it.lastSeen = userKey
+			it.lastSeen = bytes.Clone(userKey)
 
 			if isTombstone {
 				// Key was deleted before readTS, proceed to next user key
