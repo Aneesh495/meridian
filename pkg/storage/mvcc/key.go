@@ -72,6 +72,9 @@ func DecodeVersionKey(encoded []byte) ([]byte, hlc.Timestamp, bool, error) {
 	invLogical := binary.BigEndian.Uint16(encoded[offset+8 : offset+10])
 	nodeID := binary.BigEndian.Uint64(encoded[offset+10 : offset+18])
 	tag := KeyTag(encoded[offset+18])
+	if tag != TagVersion && tag != TagTombstone {
+		return nil, hlc.ZeroTimestamp, false, ErrInvalidMVCCKey
+	}
 
 	ts := hlc.Timestamp{
 		WallTime: int64(^invWall),
