@@ -248,3 +248,77 @@ func TestRecoveredPrimaryCannotCommitMismatchedSecondaryAndRetainsIdentityInSnap
         t.Fatal("query exposed mutable decision state")
     }
 }
+
+
+func TestPreparedCommitDoesNotExposePrimaryAfterSameGroupParticipantRollback(t *testing.T) {
+    f:=newTwoGroupFixture(t)
+    c:=f.coords[1]
+    owner:=core.TxnID("cohort-interleaved-rollback")
+    f.prepare(t,owner)
+    in:=intentExample(owner)
+    path:=filepath.Join(t.TempDir(),"interleaved.json")
+    if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+    // Freeze the remote quorum after both groups prepared. The coordinator
+    // can observe apple and berry locally, but must wait at orange.
+    for _,id:=range []core.NodeID{2,3}{
+        f.mesh[2].Register(id,func(core.NodeID,protocol.MsgType,[]byte){})
+    }
+    restored:=false
+    restore:=func(){
+        if restored{return}
+        restored=true
+        for _,id:=range []core.NodeID{2,3}{
+            replica:=f.coords[id]
+            f.mesh[2].Register(id,func(from core.NodeID,kind protocol.MsgType,data []byte){
+                _=replica.Step(2,from,kind,data)
+            })
+        }
+    }
+    defer restore()
+    before:=f.nodes[1][1].LastApplied()
+    type outcome struct{receipt PreparedRecoveryReceipt;err error}
+    done:=make(chan outcome,1)
+    go func(){r,e:=c.CommitPrepared(path,3*time.Second);done<-outcome{r,e}}()
+    deadline:=time.Now().Add(time.Second)
+    for f.nodes[1][1].LastApplied()<before+2 && time.Now().Before(deadline){
+        time.Sleep(time.Millisecond)
+    }
+    if f.nodes[1][1].LastApplied()<before+2{t.Fatal("local primary and secondary read barriers did not complete")}
+    // The exact owner/berry rollback is replicated on the same group
+    // after the preflight barrier, while remote quorum is still absent.
+    result,err:=c.ProposeTxnWait(1,core.OpTxnRollback,protocol.EncodeRollbackRequest(&protocol.RollbackRequest{
+        TxnID:owner,Keys:[][]byte{[]byte("berry")},
+    }),time.Second)
+    if err!=nil||!result.Accepted{t.Fatal(result,err)}
+    if f.fsms[1][1].QueryTxnDecision([]byte("berry"),owner).State!="rolledback"{t.Fatal("rollback not applied")}
+    restore()
+    var got outcome
+    select{case got=<-done:case <-time.After(4*time.Second):t.Fatal("commit did not finish")}
+    if !errors.Is(got.err,ErrDecisionUnresolved)||got.receipt.Primary.State!="prepared"||len(got.receipt.Resolved)!=0{
+        t.Fatalf("same-group rollback authorized irreversible primary: %+v, %v",got.receipt,got.err)
+    }
+    for _,k:=range []PreparedKey{{1,[]byte("apple")},{2,[]byte("orange")}}{
+        if decision:=f.fsms[k.Shard][1].QueryTxnDecision(k.Key,owner);decision.State!="prepared"{t.Fatal(k,decision)}
+        if _,ok:=f.fsms[k.Shard][1].Get(string(k.Key));ok{t.Fatal("partial value became visible",k)}
+    }
+}
+
+
+func TestPreparedCommitPublishesCompleteLocalCohort(t *testing.T){
+    f:=newTwoGroupFixture(t);c:=f.coords[1];owner:=core.TxnID("cohort-atomic-success")
+    f.prepare(t,owner)
+    in:=intentExample(owner);path:=filepath.Join(t.TempDir(),"complete.json")
+    if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+    receipt,err:=c.CommitPrepared(path,2*time.Second)
+    if err!=nil||receipt.Primary.State!="committed"||len(receipt.Resolved)!=2||len(receipt.Pending)!=0{
+        t.Fatal(receipt,err)
+    }
+    for _,k:=range []PreparedKey{{1,[]byte("apple")},{1,[]byte("berry")},{2,[]byte("orange")}}{
+        decision:=f.fsms[k.Shard][1].QueryTxnDecision(k.Key,owner)
+        value,ok:=f.fsms[k.Shard][1].Get(string(k.Key))
+        if decision.State!="committed"||!decision.CommitTS.Equal(in.CommitTS)||!ok||
+            !bytes.Equal(value,[]byte("value-"+string(k.Key))){t.Fatal(k,decision,value)}
+    }
+    receipt,err=c.RecoverPreparedCommit(path,time.Second)
+    if err!=nil||len(receipt.Resolved)!=2||len(receipt.Pending)!=0{t.Fatal(receipt,err)}
+}

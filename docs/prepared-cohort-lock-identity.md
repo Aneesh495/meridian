@@ -9,3 +9,27 @@ Before requesting an initial primary commit, the coordinator verifies that the p
 The native regression uses two genuine three-replica local Raft groups and varies the secondary's primary lock, start timestamp, or minimum commit timestamp. The previous implementation incorrectly committed the primary in all three cases, even making unrelated secondary data visible for the first two. The recovery control also reconstructs a terminal primary and preserves its prepare identity through snapshot/restore and immutable query readback.
 
 This is a preflight and reconciliation identity fence. It does not establish globally serializable distributed commit, prevent a separate caller from racing an unauthorized standalone participant rollback, or implement network routing between remote leaders.
+
+
+## Atomic primary-shard admission
+
+A read barrier is not a reservation. While the coordinator waits for
+another shard's prepare query, a same-shard participant can be rolled
+back after its own successful preflight read. Committing the primary
+key alone would then publish a value even though its local participant
+has an incompatible terminal decision. The initial primary proposal
+now includes every saved key routed to the primary shard. The existing
+typed FSM validates all those keys in one Raft log apply before changing
+any value or lock. A conflicting local rollback therefore rejects the
+entire proposal; the primary remains prepared, and the recovery receipt
+does not authorize remote resolution.
+
+The regression uses two three-replica groups: block the remote query
+quorum, wait for the two local read barriers, replicate the intervening
+local rollback, and restore the remote quorum. The previous version
+could commit the primary despite the terminal rollback. A normal
+multi-group commit and repeated recovery continue to succeed. This
+improves the atomicity of the initial *local* cohort; it does not reserve
+a remote participant or close the analogous cross-group race. Legacy
+single-key terminal primary recovery remains an explicitly separate
+path.

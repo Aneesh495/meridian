@@ -202,7 +202,15 @@ func(c *Coordinator) resolvePrepared(path string,timeout time.Duration,initiate 
                 return receipt,errors.Join(ErrDecisionUnresolved,err)
             }
         }
-        data:=protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:in.Owner,CommitTS:in.CommitTS,Keys:[][]byte{in.Primary.Key}})
+        // The primary shard already offers an atomic multi-key apply. Use
+        // it for all of the frozen participants hosted by that shard, not
+        // only the primary: a rollback after preflight must reject the
+        // whole local cohort before any of its values become visible.
+        primaryKeys:=[][]byte{in.Primary.Key}
+        for _,k:=range in.Secondaries{
+            if k.Shard==in.Primary.Shard{primaryKeys=append(primaryKeys,k.Key)}
+        }
+        data:=protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:in.Owner,CommitTS:in.CommitTS,Keys:primaryKeys})
         if remaining()<=0{return receipt,errors.Join(ErrDecisionUnresolved,raft.ErrProposeTimeout)}
         accepted,proposalErr:=c.ProposeTxnWait(in.Primary.Shard,core.OpTxnCommit,data,remaining())
         if proposalErr!=nil{return receipt,errors.Join(ErrDecisionUnresolved,proposalErr)}
