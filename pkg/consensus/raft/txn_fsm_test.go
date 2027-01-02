@@ -211,3 +211,67 @@ func TestReplicatedRollbackFencesDelayedPrepareAcrossSnapshot(t *testing.T) {
     submit(core.OpTxnCommit,otherCommit,true)
     if value,ok:=fsm.Get("key");!ok||string(value)!="preserved"{t.Fatalf("foreign value lost: %q",value)}
 }
+
+
+func TestReplicatedCommitRejectsMixedPrepareCohorts(t *testing.T) {
+    for _, mode := range []string{"primary","start","terminal-primary","terminal-start","terminal-unknown","valid"} {
+        t.Run(mode,func(t *testing.T){
+            fsm:=NewKeyValueFSM()
+            owner:=core.TxnID("cohort")
+            first:=[]byte("primary")
+            second:=[]byte("secondary")
+            start:=hlc.NewTimestamp(10,0,1)
+            otherStart:=start
+            otherPrimary:=first
+            if mode=="primary"||mode=="terminal-primary" {otherPrimary=[]byte("foreign-primary")}
+            if mode=="start"||mode=="terminal-start" {otherStart=hlc.NewTimestamp(11,0,1)}
+            commitTS:=hlc.NewTimestamp(30,0,1)
+            submit:=func(op core.OpType,data []byte) ReplicatedTxnResult {
+                t.Helper()
+                v,err:=fsm.Apply(protocol.RaftLogEntry{Type:op,Data:data})
+                if err!=nil {t.Fatal(err)}
+                got,ok:=v.(ReplicatedTxnResult)
+                if !ok {t.Fatalf("missing decision: %T",v)}
+                return got
+            }
+            prepare:=func(key,primary []byte,ts,min hlc.Timestamp){
+                t.Helper()
+                req:=&protocol.PrewriteRequest{TxnID:owner,PrimaryLock:primary,StartTS:ts,
+                    MinCommitTS:min,LockTTL:10,Mutations:[]protocol.Mutation{{Op:core.OpPut,Key:key,Value:[]byte("value")}}}
+                if !submit(core.OpTxnPrepare,protocol.EncodePrewriteRequest(req)).Accepted {t.Fatal("prepare rejected")}
+            }
+            prepare(first,first,start,start)
+            prepare(second,otherPrimary,otherStart,hlc.NewTimestamp(20,0,1))
+            if mode=="terminal-primary"||mode=="terminal-start"||mode=="terminal-unknown" {
+                if !submit(core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first}})).Accepted {
+                    t.Fatal("single-key terminal commit rejected")
+                }
+                if mode=="terminal-unknown" {
+                    k:=replicatedDecisionKey{string(first),owner}
+                    legacy:=fsm.decisions[k];legacy.Prepare=nil;fsm.decisions[k]=legacy
+                }
+                snap,err:=fsm.Snapshot();if err!=nil {t.Fatal(err)}
+                fsm=NewKeyValueFSM();if err=fsm.Restore(snap);err!=nil {t.Fatal(err)}
+                if !submit(core.OpTxnCommit,protocol.EncodeCommitRequest(&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first}})).Accepted {
+                    t.Fatal("exact legacy terminal retry rejected")
+                }
+            }
+            req:=&protocol.CommitRequest{TxnID:owner,CommitTS:commitTS,Keys:[][]byte{first,second}}
+            result:=submit(core.OpTxnCommit,protocol.EncodeCommitRequest(req))
+            if result.Accepted!=(mode=="valid") {t.Errorf("mixed commit accepted=%v for %s",result.Accepted,mode)}
+            if mode=="valid" {
+                if !submit(core.OpTxnCommit,protocol.EncodeCommitRequest(req)).Accepted {t.Fatal("exact retry rejected")}
+                for _,k:=range [][]byte{first,second} {
+                    if v,ok:=fsm.Get(string(k));!ok||string(v)!="value" {t.Errorf("valid commit missing %q",k)}
+                }
+            } else {
+                if _,ok:=fsm.Get(string(second));ok {t.Error("foreign cohort secondary published")}
+                if fsm.QueryTxnDecision(second,owner).State!="prepared" {t.Error("foreign prepare overwritten")}
+                if mode=="primary"||mode=="start" {
+                    if _,ok:=fsm.Get(string(first));ok {t.Error("partial commit published primary")}
+                    if fsm.QueryTxnDecision(first,owner).State!="prepared" {t.Error("primary prepare overwritten")}
+                } else if fsm.QueryTxnDecision(first,owner).State!="committed" {t.Error("prior terminal decision changed")}
+            }
+        })
+    }
+}

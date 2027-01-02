@@ -66,3 +66,27 @@ The native regression first exercises the old generic route, which
 replicated a foreign range's prepared intent. The typed route tests
 preflight rejection, foreign-owner conflict, three replica commit and
 rollback, quorum loss with ambiguous completion and identical retry.
+
+## Immutable identity within a local commit cohort
+
+Owner equality alone does not identify an atomic prepare cohort. The replicated
+commit preflight also requires each unresolved intent and each known terminal
+prepare identity to agree on its primary key and start timestamp. Individual
+minimum commit timestamps may differ; the chosen commit timestamp must meet
+each key's own minimum. The preflight completes over every supplied key before
+publishing any values, so a conflicting cohort leaves all unresolved intents
+untouched. A previously committed key keeps its irrevocable decision.
+
+A legacy terminal row may lack prepare identity. It can confirm its own exact
+commit retry but cannot authorize publication of another unresolved intent in
+the same request. No identity is inferred from the commit time. Known terminal
+identities remain subject to the same primary/start agreement. This check adds
+linear work in the requested key count, with byte-key comparison and no extra
+cross-group round trip; it is not a proof of inter-group decision authority or
+a solution to the remote participant rollback race.
+
+Native regressions construct separate prepares sharing an owner but differing
+in primary or start timestamp, repeat the mismatch with an already-committed
+key restored from a snapshot, and exercise a legacy terminal row with missing
+identity. A positive pair shares primary/start while having different per-key
+minimum timestamps and permits an exact terminal retry.
