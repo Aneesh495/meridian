@@ -12,6 +12,9 @@ import (
 // ErrClockDriftTooHigh indicates that the remote timestamp exceeds the maximum tolerable physical offset.
 var ErrClockDriftTooHigh = errors.New("meridian/hlc: remote timestamp exceeds maximum physical clock drift")
 
+// ErrClockExhausted means no larger timestamp fits the encoded representation.
+var ErrClockExhausted = errors.New("meridian/hlc: timestamp representation exhausted")
+
 // PhysicalTimeSource abstracts the physical wall-clock provider.
 type PhysicalTimeSource func() int64
 
@@ -53,61 +56,79 @@ func NewClockWithSource(nodeID core.NodeID, maxOffset time.Duration, source Phys
 	}
 }
 
+// advanceLogical preserves total order when all logical ticks at one wall
+// instant are exhausted. Neither encoded timestamp layout nor node ID changes.
+func advanceLogical(wall int64, logical uint16) (int64, uint16, error) {
+	if logical != ^uint16(0) {
+		return wall, logical+1, nil
+	}
+	if wall == int64(1<<63-1) {
+		return wall, logical, ErrClockExhausted
+	}
+	return wall+1, 0, nil
+}
+
 // Now returns a new monotonically increasing timestamp for a local event.
+// Use NowChecked if the caller must handle representational exhaustion.
+// The legacy infallible interface cannot return a valid larger timestamp at
+// exhaustion, so it fails explicitly rather than returning a duplicate.
 func (c *Clock) Now() Timestamp {
+	ts,err:=c.NowChecked()
+	if err!=nil { panic(err) }
+	return ts
+}
+
+// NowChecked advances the clock or returns an error without changing state.
+func (c *Clock) NowChecked() (Timestamp,error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	pt := c.nowSource()
-
-	if pt > c.latest.WallTime {
-		c.latest.WallTime = pt
-		c.latest.Logical = 0
+	pt:=c.nowSource()
+	if pt>c.latest.WallTime {
+		c.latest.WallTime=pt
+		c.latest.Logical=0
 	} else {
-		c.latest.Logical++
+		wall,logical,err:=advanceLogical(c.latest.WallTime,c.latest.Logical)
+		if err!=nil { return c.latest,err }
+		c.latest.WallTime=wall
+		c.latest.Logical=logical
 	}
-
-	return c.latest
+	return c.latest,nil
 }
 
 // Update advances the local clock based on a received remote timestamp.
-// Used when receiving network messages to maintain causal order.
-func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
+func (c *Clock) Update(remote Timestamp) (Timestamp,error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	pt := c.nowSource()
-
-	// Verify drift limit: remote wall-clock cannot be too far in the future
-	if remote.WallTime > pt && (remote.WallTime-pt) > c.maxOffset {
-		return c.latest, fmt.Errorf("%w: remote=%d local_pt=%d offset=%d max=%d",
-			ErrClockDriftTooHigh, remote.WallTime, pt, remote.WallTime-pt, c.maxOffset)
-	}
-
-	maxWall := pt
-	if c.latest.WallTime > maxWall {
-		maxWall = c.latest.WallTime
-	}
-	if remote.WallTime > maxWall {
-		maxWall = remote.WallTime
-	}
-
-	if maxWall == c.latest.WallTime && maxWall == remote.WallTime {
-		maxLogical := c.latest.Logical
-		if remote.Logical > maxLogical {
-			maxLogical = remote.Logical
+	pt:=c.nowSource()
+	// For ordered signed endpoints this unsigned difference is the exact
+	// nonnegative mathematical offset, even if it exceeds MaxInt64.
+	if remote.WallTime>pt {
+		offset:=uint64(remote.WallTime)-uint64(pt)
+		if c.maxOffset<0 || offset>uint64(c.maxOffset) {
+			return c.latest,fmt.Errorf("%w: remote=%d local_pt=%d offset=%d max=%d",
+				ErrClockDriftTooHigh,remote.WallTime,pt,offset,c.maxOffset)
 		}
-		c.latest.Logical = maxLogical + 1
-	} else if maxWall == c.latest.WallTime {
-		c.latest.Logical++
-	} else if maxWall == remote.WallTime {
-		c.latest.Logical = remote.Logical + 1
-	} else {
-		c.latest.Logical = 0
 	}
-
-	c.latest.WallTime = maxWall
-	return c.latest, nil
+	maxWall:=pt
+	if c.latest.WallTime>maxWall { maxWall=c.latest.WallTime }
+	if remote.WallTime>maxWall { maxWall=remote.WallTime }
+	var logical uint16
+	increment:=false
+	if maxWall==c.latest.WallTime {
+		logical=c.latest.Logical
+		increment=true
+	}
+	if maxWall==remote.WallTime {
+		if !increment || remote.Logical>logical { logical=remote.Logical }
+		increment=true
+	}
+	if increment {
+		wall,next,err:=advanceLogical(maxWall,logical)
+		if err!=nil { return c.latest,err }
+		maxWall,logical=wall,next
+	}
+	c.latest.WallTime,c.latest.Logical=maxWall,logical
+	return c.latest,nil
 }
 
 // Latest returns the current state of the clock without advancing it.

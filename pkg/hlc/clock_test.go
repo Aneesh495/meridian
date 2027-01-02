@@ -150,3 +150,17 @@ func TestLogicalCounterOverflowPreservesCausality(t *testing.T) {
 		t.Errorf("signed drift overflow was accepted: %v",err)
 	}
 }
+
+func TestClockExhaustionFailsWithoutMutatingState(t *testing.T) {
+	const maxWall = int64(1<<63-1)
+	clock:=NewClockWithSource(core.NodeID(1), time.Second,func() int64 { return maxWall })
+	clock.latest=NewTimestamp(maxWall,65535,1)
+	before:=clock.Latest()
+	if next,err:=clock.NowChecked(); !errors.Is(err,ErrClockExhausted) || !next.Equal(before) {
+		t.Fatalf("local exhaustion: %v %v",next,err)
+	}
+	if next,err:=clock.Update(NewTimestamp(maxWall,65535,2)); !errors.Is(err,ErrClockExhausted) || !next.Equal(before) {
+		t.Fatalf("remote exhaustion: %v %v",next,err)
+	}
+	if !clock.Latest().Equal(before) { t.Fatal("exhaustion changed clock") }
+}
