@@ -302,3 +302,23 @@ func TestPreparedCommitDoesNotExposePrimaryAfterSameGroupParticipantRollback(t *
         if _,ok:=f.fsms[k.Shard][1].Get(string(k.Key));ok{t.Fatal("partial value became visible",k)}
     }
 }
+
+
+func TestPreparedCommitPublishesCompleteLocalCohort(t *testing.T){
+    f:=newTwoGroupFixture(t);c:=f.coords[1];owner:=core.TxnID("cohort-atomic-success")
+    f.prepare(t,owner)
+    in:=intentExample(owner);path:=filepath.Join(t.TempDir(),"complete.json")
+    if err:=WritePreparedCommitIntent(path,in);err!=nil{t.Fatal(err)}
+    receipt,err:=c.CommitPrepared(path,2*time.Second)
+    if err!=nil||receipt.Primary.State!="committed"||len(receipt.Resolved)!=2||len(receipt.Pending)!=0{
+        t.Fatal(receipt,err)
+    }
+    for _,k:=range []PreparedKey{{1,[]byte("apple")},{1,[]byte("berry")},{2,[]byte("orange")}}{
+        decision:=f.fsms[k.Shard][1].QueryTxnDecision(k.Key,owner)
+        value,ok:=f.fsms[k.Shard][1].Get(string(k.Key))
+        if decision.State!="committed"||!decision.CommitTS.Equal(in.CommitTS)||!ok||
+            !bytes.Equal(value,[]byte("value-"+string(k.Key))){t.Fatal(k,decision,value)}
+    }
+    receipt,err=c.RecoverPreparedCommit(path,time.Second)
+    if err!=nil||len(receipt.Resolved)!=2||len(receipt.Pending)!=0{t.Fatal(receipt,err)}
+}
