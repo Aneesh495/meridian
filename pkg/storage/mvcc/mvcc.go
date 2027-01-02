@@ -153,13 +153,17 @@ func (e *Engine) PutLockBeforePublish(userKey []byte, lock *Lock, before func() 
 	prefix[len(userKey)] = byte(TagVersion)
 
 	it := e.tree.NewIterator(prefix)
-	if it.HasNext() {
+	// Binary user keys can contain the version delimiter. The raw prefix
+	// may therefore contain records belonging to other keys. A conflicting
+	// version must match the exact decoded user key, regardless of order.
+	for it.HasNext() {
 		leaf, ok := it.Next()
-		if ok {
-			_, latestTS, _, err := DecodeVersionKey(leaf.Key)
-			if err == nil && lock.StartTS.Less(latestTS) {
-				return ErrWriteConflict
-			}
+		if !ok {
+			break
+		}
+		key, versionTS, _, err := DecodeVersionKey(leaf.Key)
+		if err == nil && bytes.Equal(key, userKey) && lock.StartTS.Less(versionTS) {
+			return ErrWriteConflict
 		}
 	}
 

@@ -191,3 +191,37 @@ func TestSnapshotIteratorOwnsPrefixAndPriorVersionIdentity(t *testing.T) {
 		t.Fatalf("iterator mutated stored record: %q %v", got, err)
 	}
 }
+
+func TestPrewriteConflictUsesOnlyExactBinaryUserKey(t *testing.T) {
+	key := []byte("a")
+	foreign := []byte{'a', 0, 0}
+	start := hlc.NewTimestamp(100, 0, 1)
+	for _, tc := range []struct {
+		name string
+		foreignTS hlc.Timestamp
+		targetTS hlc.Timestamp
+		wantConflict bool
+	}{
+		{"foreign-newer-only", hlc.NewTimestamp(200, 0, 1), hlc.NewTimestamp(50, 0, 1), false},
+		{"foreign-older-masks-newer-exact", hlc.NewTimestamp(20, 0, 1), hlc.NewTimestamp(200, 0, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine()
+			_ = e.Put(foreign, []byte("foreign"), tc.foreignTS)
+			_ = e.Put(key, []byte("target"), tc.targetTS)
+			persisted := 0
+			err := e.PutLockBeforePublish(key, &Lock{TxnID:"owner", StartTS:start, Op:core.OpPut, Value:[]byte("intent")}, func() error {
+				persisted++
+				return nil
+			})
+			if tc.wantConflict {
+				if !errors.Is(err, ErrWriteConflict) || persisted != 0 {
+					t.Fatalf("newer exact version must block prewrite before persistence: err=%v calls=%d", err, persisted)
+				}
+				if _, found := e.GetLock(key); found { t.Fatal("conflict published an intent") }
+			} else if err != nil || persisted != 1 {
+				t.Fatalf("foreign key cannot block prewrite: err=%v calls=%d", err, persisted)
+			}
+		})
+	}
+}
