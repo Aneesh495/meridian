@@ -127,3 +127,26 @@ func TestTimestampSerializationRoundTrip(t *testing.T) {
 		t.Fatalf("binary round-trip mismatch: orig=%v, decoded=%v", orig, decoded)
 	}
 }
+
+func TestLogicalCounterOverflowPreservesCausality(t *testing.T) {
+	clock := NewClockWithSource(core.NodeID(1), 250*time.Millisecond, func() int64 { return 1000 })
+	prior := clock.Now()
+	for i:=0;i<65537;i++ {
+		next:=clock.Now()
+		if !prior.Less(next) {
+			t.Errorf("local timestamp wrapped at step %d: %v then %v",i,prior,next)
+			break
+		}
+		prior=next
+	}
+	remote:=NewTimestamp(2000,65535,core.NodeID(9))
+	other:=NewClockWithSource(core.NodeID(2),250*time.Millisecond,func() int64 { return 2000 })
+	next,err:=other.Update(remote)
+	if err!=nil || !remote.Less(next) || next.WallTime!=2001 || next.Logical!=0 {
+		t.Errorf("remote max logical not carried: remote=%v got=%v err=%v",remote,next,err)
+	}
+	far:=NewClockWithSource(core.NodeID(2),250*time.Millisecond,func() int64 { return -9223372036854775807-1 })
+	if _,err:=far.Update(NewTimestamp(9223372036854775807,0,9)); !errors.Is(err,ErrClockDriftTooHigh) {
+		t.Errorf("signed drift overflow was accepted: %v",err)
+	}
+}
